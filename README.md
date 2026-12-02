@@ -4,8 +4,8 @@ A Yoke Plugin for the virtual desktops of [hyprland-vdm](https://github.com/DavB
 
 | | |
 | --- | --- |
-| questions | `desktops.status`: the desktops with their names and how many windows each holds, the groups with their active desktop, the slots, the monitor profile and the profiles that can be forced, with its sequence |
-| commands | `desktops.switch` `{"desktop": 3 \| "next" \| "prev", "group"?: "…", "output"?: "…"}`, `desktops.rename` `{"desktop", "name"}`, `desktops.window.move` `{"desktop", "window"?, "follow"?}`, `desktops.profile.set` `{"profile": "<name>" \| "auto"}` |
+| questions | `desktops.status`: the desktops with their names and how many windows each holds, the groups with their active desktop, the slots, the monitor profile and the profiles that can be forced, the bounds of the number of desktops (`min`, `max`) and whether spare desktops manage it (`dynamic`), with its sequence |
+| commands | `desktops.switch` `{"desktop": 3 \| "next" \| "prev", "group"?: "…", "output"?: "…"}`, `desktops.rename` `{"desktop", "name"}`, `desktops.window.move` `{"desktop", "window"?, "follow"?}`, `desktops.profile.set` `{"profile": "<name>" \| "auto"}`, `desktops.create` `{"name"?}`, `desktops.destroy` `{"desktop"?: 3 \| "current"}` |
 | streams | `desktops.status`: every change, none lost |
 | occurrences | `desktops.notice`: a notice of hyprland-vdm (10 info, 40 warn, 60 error), its level, code and message in its detail |
 
@@ -17,6 +17,8 @@ Every payload is JSON and states `schema`; a question takes `{}`.
 
 **Commands are hyprland-vdm's own** (`vdctl` in its JSON form), and its error codes come back as the command's failure: `invalid`, `not_found`, `not_applicable`, `unavailable`. A command that arrives while outputs are changing is done once they settle.
 
+**Creating and destroying desktops** works where the number of desktops is variable (`min` below `max`) and not managed by spare desktops (`dynamic` is `null`); otherwise hyprland-vdm refuses it as `not_applicable`. `desktops.create` adds a desktop at the end, and its acknowledgement names it ("desktop 6 was added"). `desktops.destroy` removes one, the current desktop by default: its windows go to the previous desktop and the following ones are renumbered, which the status stream shows.
+
 **Notices** reach the Plugin when hyprland-vdm sends them as events (`vdm.defaults{ notify_via = "events" }`). Each becomes a desktop notification on the session's bus, shown by whichever server holds `org.freedesktop.Notifications` with every other notification, and the occurrence `desktops.notice`.
 
 ## Finding Hyprland
@@ -25,7 +27,7 @@ A Yoke unit is launched with no environment beyond its own, so `HYPRLAND_INSTANC
 
 ## Requirements
 
-- Hyprland 0.57 with hyprland-vdm 0.4.0 or newer (interface 1). `profiles` in `vdprofile` comes with 0.5.0, and is empty before.
+- Hyprland 0.57 with hyprland-vdm 0.4.0 or newer (interface 1). With 0.5.0 come `profiles` in `vdprofile` (empty before), the bounds `min`, `max` and `dynamic` (before, both bounds are `count` and `dynamic` is `null`), and `desktops.create` and `desktops.destroy`, which fail as `invalid` before.
 - Yoke 0.17 or newer.
 
 ## Use

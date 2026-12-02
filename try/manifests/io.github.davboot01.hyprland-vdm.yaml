@@ -8,6 +8,8 @@ commands:
   - id: desktops.rename
   - id: desktops.window.move
   - id: desktops.profile.set
+  - id: desktops.create
+  - id: desktops.destroy
 queries:
   - id: desktops.status
 occurrences:
@@ -28,6 +30,12 @@ capabilities:
   - name: command.desktops.profile.set.accept
     governs:
       command: desktops.profile.set
+  - name: command.desktops.create.accept
+    governs:
+      command: desktops.create
+  - name: command.desktops.destroy.accept
+    governs:
+      command: desktops.destroy
   - name: stream.desktops.status.publish
     governs:
       stream: desktops.status
