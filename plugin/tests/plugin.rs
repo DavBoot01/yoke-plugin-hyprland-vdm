@@ -232,11 +232,56 @@ async fn commands_become_vdctl_requests() {
         (RENAME, r#"{"desktop":2,"name":"Mail"}"#, r#"j/vdctl {"desktop":2,"name":"Mail","op":"rename"}"#, "desktop 2 is Mail"),
         (WINDOW_MOVE, r#"{"desktop":4,"follow":true}"#, r#"j/vdctl {"desktop":4,"follow":true,"op":"move"}"#, "the focused window is on desktop 4"),
         (PROFILE_SET, r#"{"profile":"auto"}"#, r#"j/vdctl {"name":"auto","op":"profile"}"#, "the profile is chosen automatically"),
+        (CREATE, "{}", r#"j/vdctl {"op":"create"}"#, "a desktop was added"),
+        (CREATE, r#"{"name":"Notes"}"#, r#"j/vdctl {"name":"Notes","op":"create"}"#, "a desktop was added"),
+        (DESTROY, "", r#"j/vdctl {"desktop":"current","op":"destroy"}"#, "the current desktop was removed"),
+        (DESTROY, r#"{"desktop":"current"}"#, r#"j/vdctl {"desktop":"current","op":"destroy"}"#, "the current desktop was removed"),
+        (DESTROY, r#"{"desktop":4}"#, r#"j/vdctl {"desktop":4,"op":"destroy"}"#, "desktop 4 was removed"),
     ] {
         handle(&core, &command(cmd, payload), &d).await.unwrap();
         assert_eq!(fake.asked.lock().unwrap().pop().unwrap(), request);
         assert_eq!(core.take(), vec![format!("ack Done: {line}")]);
     }
+}
+
+#[tokio::test]
+async fn create_says_which_desktop_it_added() {
+    let (fake, core) = (Fake::new(), Core::default());
+    let d = Desktops::new();
+    d.attach(Some(fake.clone()));
+    *fake.answer.lock().unwrap() = r#"{"ok":true,"seq":12,"desktop":6}"#.into();
+    handle(&core, &command(CREATE, r#"{"name":"Notes"}"#), &d).await.unwrap();
+    assert_eq!(core.take(), vec!["ack Done: desktop 6 was added"]);
+
+    *fake.answer.lock().unwrap() = r#"{"error":"the number of desktops is managed by dynamic","code":"not_applicable"}"#.into();
+    handle(&core, &command(CREATE, "{}"), &d).await.unwrap();
+    assert_eq!(core.take(), vec!["ack Failed: not_applicable: the number of desktops is managed by dynamic"]);
+
+    let asked = fake.asked.lock().unwrap().len();
+    for (cmd, payload) in [(CREATE, r#"{"name":" "}"#), (CREATE, r#"{"name":3}"#), (DESTROY, r#"{"desktop":0}"#), (DESTROY, r#"{"desktop":"last"}"#), (DESTROY, r#"{"desktop":2,"follow":true}"#)] {
+        handle(&core, &command(cmd, payload), &d).await.unwrap();
+        assert!(core.take()[0].starts_with("ack Failed: invalid: "), "{cmd} {payload}");
+    }
+    assert_eq!(fake.asked.lock().unwrap().len(), asked, "nothing invalid reaches Hyprland");
+}
+
+#[tokio::test]
+async fn the_bounds_come_from_hyprland_vdm_or_are_the_count() {
+    let (fake, core) = (Fake::new(), Core::default());
+    let d = Desktops::new();
+    d.attach(Some(fake.clone()));
+    d.refresh(&core).await.0.unwrap();
+    let s = status(&core, &d).await;
+    assert_eq!((s["min"].as_u64(), s["max"].as_u64(), s["dynamic"].clone()), (Some(5), Some(5), Value::Null), "before 0.5 the number is fixed");
+
+    let mut v05 = fake.status();
+    v05["min"] = json!(2);
+    v05["max"] = json!(9);
+    v05["dynamic"] = json!({ "spare": 1, "shrink_delay_ms": 1000 });
+    let windows = json!({ "desktops": [] });
+    let b = body(&v05, &windows, &Value::Null);
+    assert_eq!((b["min"].as_u64(), b["max"].as_u64()), (Some(2), Some(9)));
+    assert_eq!(b["dynamic"]["spare"], 1);
 }
 
 #[tokio::test]

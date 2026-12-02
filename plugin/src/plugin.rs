@@ -8,7 +8,7 @@
 //! - **Where Hyprland or hyprland-vdm is not there, the record says so** (`available: false` and a
 //!   `reason`), rather than the question failing: a bar shows nothing and waits.
 //! - **The commands are hyprland-vdm's own** (`vdctl` in its JSON form): switching, renaming, moving a
-//!   window, forcing a profile. hyprland-vdm's error codes come back as the command's failure.
+//!   window, forcing a profile, creating and destroying a desktop. hyprland-vdm's error codes come back as the command's failure.
 //! - **A notice of hyprland-vdm** (`notify_via = "events"`) becomes a desktop notification and the
 //!   occurrence `desktops.notice`, its facts as JSON in its detail.
 
@@ -38,7 +38,9 @@ pub const SWITCH: &str = "desktops.switch";
 pub const RENAME: &str = "desktops.rename";
 pub const WINDOW_MOVE: &str = "desktops.window.move";
 pub const PROFILE_SET: &str = "desktops.profile.set";
-pub const COMMANDS: [&str; 4] = [SWITCH, RENAME, WINDOW_MOVE, PROFILE_SET];
+pub const CREATE: &str = "desktops.create";
+pub const DESTROY: &str = "desktops.destroy";
+pub const COMMANDS: [&str; 6] = [SWITCH, RENAME, WINDOW_MOVE, PROFILE_SET, CREATE, DESTROY];
 
 pub const STREAMS: [&str; 1] = [STATUS];
 
@@ -155,6 +157,21 @@ pub struct ProfileInput {
     pub profile: String,
 }
 
+/// `desktops.create`: a desktop at the end, optionally named.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CreateInput {
+    pub name: Option<String>,
+}
+
+/// `desktops.destroy`: a desktop by number, or `"current"`, the active desktop of the focused output's
+/// group, which is also what an empty payload means.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DestroyInput {
+    pub desktop: Option<Value>,
+}
+
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
@@ -162,14 +179,16 @@ fn now_ms() -> u64 {
 /// The record's body where there is nothing to read.
 pub fn unavailable(reason: &str) -> Value {
     json!({
-        "available": false, "reason": reason, "api": null, "count": 0, "active": null,
+        "available": false, "reason": reason, "api": null, "count": 0, "min": 0, "max": 0, "dynamic": null,
+        "active": null,
         "desktops": [], "groups": [], "slots": [], "profile": null, "profiles": [],
     })
 }
 
 /// The record's body from hyprland-vdm's answers to `vdstatus`, `vdwindows` and `vdprofile`: what is
 /// compared to decide whether something changed. `active` is the desktop of group `main`, or of the
-/// first group, which is what a single indicator shows.
+/// first group, which is what a single indicator shows. `min`, `max` and `dynamic` come with hyprland-vdm
+/// 0.5; before, the number of desktops is fixed and both bounds are `count`.
 pub fn body(status: &Value, windows: &Value, profile: &Value) -> Value {
     let empty = Vec::new();
     let list = |v: &Value| v.as_array().unwrap_or(&empty).clone();
@@ -204,8 +223,10 @@ pub fn body(status: &Value, windows: &Value, profile: &Value) -> Value {
             })
         })
         .collect();
+    let bound = |b: &str| if status[b].is_u64() { status[b].clone() } else { status["count"].clone() };
     json!({
-        "available": true, "reason": null, "api": status["api"], "count": status["count"], "active": active,
+        "available": true, "reason": null, "api": status["api"], "count": status["count"],
+        "min": bound("min"), "max": bound("max"), "dynamic": status["dynamic"], "active": active,
         "desktops": desktops, "groups": groups, "slots": slots, "profile": status["profile"],
         "profiles": list(&profile["profiles"]),
     })
@@ -275,8 +296,33 @@ pub fn request(command: &str, payload: &[u8]) -> Result<(Value, String), Error> 
             let line = if i.profile == "auto" { "the profile is chosen automatically".to_string() } else { format!("the profile is {}", i.profile) };
             Ok((json!({ "op": "profile", "name": i.profile }), line))
         }
+        CREATE => {
+            let i: CreateInput = input(command, payload)?;
+            let mut r = json!({ "op": "create" });
+            match i.name {
+                Some(n) if n.trim().is_empty() => return Err(Error::Invalid("the name is empty".into())),
+                Some(n) => r["name"] = json!(n),
+                None => {}
+            }
+            Ok((r, "a desktop was added".into()))
+        }
+        DESTROY => {
+            let i: DestroyInput = input(command, payload)?;
+            let (desktop, line) = match i.desktop {
+                None => (json!("current"), "the current desktop was removed".to_string()),
+                Some(Value::String(s)) if s == "current" => (json!(s), "the current desktop was removed".to_string()),
+                Some(Value::Number(n)) if n.as_u64().is_some_and(|n| n >= 1) => (Value::Number(n.clone()), format!("desktop {n} was removed")),
+                _ => return Err(Error::Invalid("desktop is a number from 1 or \"current\"".into())),
+            };
+            Ok((json!({ "op": "destroy", "desktop": desktop }), line))
+        }
         other => Err(Error::Invalid(format!("{other} is not a command of {PLUGIN}"))),
     }
+}
+
+/// The desktop a `create` added, where hyprland-vdm says which (not when the command was queued).
+pub fn created(answer: &str) -> Option<u64> {
+    serde_json::from_str::<Value>(answer).ok()?["desktop"].as_u64()
 }
 
 /// How alarming a notice is, by its level.
@@ -432,6 +478,10 @@ impl Desktops {
         let h = self.hyprland()?;
         let answer = h.request(&format!("j/vdctl {r}")).await.map_err(|e| Error::Unavailable(e.to_string()))?;
         let queued = outcome(&answer)?;
+        let line = match created(&answer) {
+            Some(n) if command == CREATE => format!("desktop {n} was added"),
+            _ => line,
+        };
         Ok(if queued { format!("{line}, once the outputs settle") } else { line })
     }
 
