@@ -25,7 +25,7 @@ A Yoke unit is launched with no environment beyond its own, so `HYPRLAND_INSTANC
 
 ## Requirements
 
-- Hyprland 0.57 with hyprland-vdm 0.4.1 or newer (interface 1; `profiles` in `vdprofile` comes with 0.4.1, and is empty before).
+- Hyprland 0.57 with hyprland-vdm 0.4.0 or newer (interface 1). `profiles` in `vdprofile` comes with 0.5.0, and is empty before.
 - Yoke 0.17 or newer.
 
 ## Use
