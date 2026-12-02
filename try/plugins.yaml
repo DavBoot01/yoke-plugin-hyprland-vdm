@@ -1,0 +1,8 @@
+plugins:
+  - id: io.github.davboot01.hyprland-vdm
+    unit: desktops
+    source: ..
+    tag: null
+    arch: x86_64
+    digest: sha256:44c15afcbb184bceacb7956d9eea4ab329b146c15da9f95999c0aabcd186734a
+    taken: 2026-12-02T15:44:46Z

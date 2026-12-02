@@ -1,0 +1,9 @@
+plugin: 1
+id: io.github.davboot01.hyprland-vdm
+language: rust
+program: hyprland-vdm
+manifest: plugin/io.github.davboot01.hyprland-vdm.yaml
+build:
+  in: plugin/
+  run: cargo build --release --target "$YOKE_RUST_TARGET" && cp "target/$YOKE_RUST_TARGET/release/hyprland-vdm" "$YOKE_OUT/hyprland-vdm"
+architectures: [x86_64, aarch64]

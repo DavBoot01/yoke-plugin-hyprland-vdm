@@ -1,0 +1,465 @@
+//! The Plugin: hyprland-vdm's desktops as a question, a stream, commands and an occurrence.
+//!
+//! - **`desktops.status` is a question and a stream of the same record**, with a sequence: the desktops
+//!   with their names and how many windows each holds, the groups with their active desktop, the slots,
+//!   the monitor profile and the profiles that can be forced. A client that subscribes and then asks holds
+//!   the present state, and drops what the stream brings at or below the sequence it was answered with.
+//!   The record is read again whenever hyprland-vdm says something changed, and counted only when it did.
+//! - **Where Hyprland or hyprland-vdm is not there, the record says so** (`available: false` and a
+//!   `reason`), rather than the question failing: a bar shows nothing and waits.
+//! - **The commands are hyprland-vdm's own** (`vdctl` in its JSON form): switching, renaming, moving a
+//!   window, forcing a profile. hyprland-vdm's error codes come back as the command's failure.
+//! - **A notice of hyprland-vdm** (`notify_via = "events"`) becomes a desktop notification and the
+//!   occurrence `desktops.notice`, its facts as JSON in its detail.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use yoke_sdk::plugin::{Capability, Command, Declaration, Event, Object, Outcome, Question, Severity, Stream, Unit};
+
+use crate::hypr::Hyprland;
+use crate::notify::Notifier;
+
+pub const PLUGIN: &str = "io.github.davboot01.hyprland-vdm";
+/// The format every answer, sample and detail states as `schema`.
+pub const SCHEMA: u32 = 1;
+/// The version of hyprland-vdm's interface this Plugin speaks.
+pub const API: u64 = 1;
+
+pub const STATUS: &str = "desktops.status";
+pub const QUERIES: [&str; 1] = [STATUS];
+
+pub const SWITCH: &str = "desktops.switch";
+pub const RENAME: &str = "desktops.rename";
+pub const WINDOW_MOVE: &str = "desktops.window.move";
+pub const PROFILE_SET: &str = "desktops.profile.set";
+pub const COMMANDS: [&str; 4] = [SWITCH, RENAME, WINDOW_MOVE, PROFILE_SET];
+
+pub const STREAMS: [&str; 1] = [STATUS];
+
+pub const NOTICE: &str = "desktops.notice";
+pub const OCCURRENCES: [&str; 1] = [NOTICE];
+
+/// The longest a command waits before it is failed.
+pub const COMMAND_WAIT: Duration = Duration::from_secs(10);
+
+pub fn declaration() -> Declaration {
+    let answer = |q: &&str| Capability { name: format!("query.{q}.answer"), governs: Object::Query(q.to_string()) };
+    let accept = |c: &&str| Capability { name: format!("command.{c}.accept"), governs: Object::Command(c.to_string()) };
+    let publish = |s: &&str| Capability { name: format!("stream.{s}.publish"), governs: Object::Stream(s.to_string()) };
+    let report = |o: &&str| Capability { name: format!("event.{o}.report"), governs: Object::Occurrence(o.to_string()) };
+    Declaration {
+        id: PLUGIN.into(),
+        queries: QUERIES.iter().map(|q| q.to_string()).collect(),
+        commands: COMMANDS.iter().map(|c| c.to_string()).collect(),
+        streams: vec![
+            // A desktop change is not one a bar may miss.
+            Stream { id: STATUS.into(), tolerates_loss: false, tolerates_reorder: false, max_frame: 0 },
+        ],
+        occurrences: OCCURRENCES.iter().map(|o| o.to_string()).collect(),
+        capabilities: QUERIES
+            .iter()
+            .map(answer)
+            .chain(COMMANDS.iter().map(accept))
+            .chain(STREAMS.iter().map(publish))
+            .chain(OCCURRENCES.iter().map(report))
+            .collect(),
+        ..Default::default()
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Error {
+    Invalid(String),
+    /// Hyprland, or hyprland-vdm in it, is not there.
+    Unavailable(String),
+    /// hyprland-vdm refused the command: its code and message.
+    Refused { code: String, message: String },
+}
+
+pub fn code(e: &Error) -> &'static str {
+    match e {
+        Error::Invalid(_) => "invalid",
+        Error::Unavailable(_) => "unavailable",
+        Error::Refused { code, .. } => match code.as_str() {
+            "bad_argument" => "invalid",
+            "not_found" => "not_found",
+            "not_applicable" => "not_applicable",
+            "not_ready" => "unavailable",
+            _ => "backend",
+        },
+    }
+}
+
+pub fn message(e: &Error) -> String {
+    match e {
+        Error::Invalid(m) | Error::Unavailable(m) => m.clone(),
+        Error::Refused { message, .. } => message.clone(),
+    }
+}
+
+fn input<T: DeserializeOwned>(what: &str, payload: &[u8]) -> Result<T, Error> {
+    let payload = if payload.iter().all(u8::is_ascii_whitespace) { b"{}".as_slice() } else { payload };
+    serde_json::from_slice(payload).map_err(|e| {
+        let kind = match e.classify() {
+            serde_json::error::Category::Data => "a field is missing, unknown or of the wrong type",
+            _ => "it is not JSON",
+        };
+        Error::Invalid(format!("the payload is not what {what} takes: {kind}, at line {} column {}", e.line(), e.column()))
+    })
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NoInput {}
+
+/// `desktops.switch`: a desktop, `"next"` or `"prev"`; the group, or the group of an output; neither is
+/// group `main`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwitchInput {
+    pub desktop: Value,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub output: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenameInput {
+    pub desktop: u32,
+    pub name: String,
+}
+
+/// `desktops.window.move`: the focused window, or the one at `window`, onto a desktop.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MoveInput {
+    pub desktop: u32,
+    #[serde(default)]
+    pub window: Option<String>,
+    #[serde(default)]
+    pub follow: bool,
+}
+
+/// `desktops.profile.set`: a profile's name, or `"auto"`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileInput {
+    pub profile: String,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
+/// The record's body where there is nothing to read.
+pub fn unavailable(reason: &str) -> Value {
+    json!({
+        "available": false, "reason": reason, "api": null, "count": 0, "active": null,
+        "desktops": [], "groups": [], "slots": [], "profile": null, "profiles": [],
+    })
+}
+
+/// The record's body from hyprland-vdm's answers to `vdstatus`, `vdwindows` and `vdprofile`: what is
+/// compared to decide whether something changed. `active` is the desktop of group `main`, or of the
+/// first group, which is what a single indicator shows.
+pub fn body(status: &Value, windows: &Value, profile: &Value) -> Value {
+    let empty = Vec::new();
+    let list = |v: &Value| v.as_array().unwrap_or(&empty).clone();
+    let mut held: HashMap<i64, usize> = HashMap::new();
+    for d in list(&windows["desktops"]) {
+        let n = list(&d["slots"]).iter().map(|s| list(&s["windows"]).len()).sum();
+        held.insert(d["index"].as_i64().unwrap_or(0), n);
+    }
+    let desktops: Vec<Value> = list(&status["desktops"])
+        .iter()
+        .map(|d| {
+            let index = d["index"].as_i64().unwrap_or(0);
+            json!({ "index": index, "name": d["name"], "windows": held.get(&index).copied().unwrap_or(0) })
+        })
+        .collect();
+    let groups: Vec<Value> = list(&status["groups"])
+        .iter()
+        .map(|g| json!({ "name": g["name"], "active": g["active"], "slots": g["slots"] }))
+        .collect();
+    let active = groups
+        .iter()
+        .find(|g| g["name"] == "main")
+        .or_else(|| groups.first())
+        .map(|g| g["active"].clone())
+        .unwrap_or(Value::Null);
+    let slots: Vec<Value> = list(&status["slots"])
+        .iter()
+        .map(|s| {
+            json!({
+                "slot": s["slot"], "connector": s["connector"], "output": s["output"], "group": s["group"],
+                "static": s["static"], "workspace": s["workspace"],
+            })
+        })
+        .collect();
+    json!({
+        "available": true, "reason": null, "api": status["api"], "count": status["count"], "active": active,
+        "desktops": desktops, "groups": groups, "slots": slots, "profile": status["profile"],
+        "profiles": list(&profile["profiles"]),
+    })
+}
+
+/// What hyprland-vdm answered a command: whether it was queued behind an output change.
+pub fn outcome(answer: &str) -> Result<bool, Error> {
+    let Ok(v) = serde_json::from_str::<Value>(answer) else {
+        return Err(Error::Unavailable(format!("hyprland-vdm is not loaded in Hyprland ({})", answer.trim())));
+    };
+    if v["ok"] == true {
+        return Ok(v["queued"] == true);
+    }
+    match (v["code"].as_str(), v["error"].as_str()) {
+        (Some(code), message) => Err(Error::Refused { code: code.into(), message: message.unwrap_or("").into() }),
+        _ => Err(Error::Unavailable(format!("hyprland-vdm answered what this Plugin does not read: {}", answer.trim()))),
+    }
+}
+
+/// The `vdctl` request a command is, in its JSON form, and the line its success is acknowledged with.
+pub fn request(command: &str, payload: &[u8]) -> Result<(Value, String), Error> {
+    match command {
+        SWITCH => {
+            let i: SwitchInput = input(command, payload)?;
+            let desktop = match &i.desktop {
+                Value::Number(n) if n.as_u64().is_some_and(|n| n >= 1) => i.desktop.clone(),
+                Value::String(s) if s == "next" || s == "prev" => i.desktop.clone(),
+                _ => return Err(Error::Invalid("desktop is a number from 1, \"next\" or \"prev\"".into())),
+            };
+            let mut r = json!({ "op": "switch", "desktop": desktop });
+            let whose = match (i.group, i.output) {
+                (Some(_), Some(_)) => return Err(Error::Invalid("give a group or an output, not both".into())),
+                (Some(g), None) => {
+                    r["group"] = json!(g);
+                    format!(" (group {g})")
+                }
+                (None, Some(o)) => {
+                    r["output"] = json!(o);
+                    format!(" (the group of {o})")
+                }
+                (None, None) => String::new(),
+            };
+            let to = match &desktop {
+                Value::String(s) => format!("the {s} desktop"),
+                d => format!("desktop {d}"),
+            };
+            Ok((r, format!("switched to {to}{whose}")))
+        }
+        RENAME => {
+            let i: RenameInput = input(command, payload)?;
+            if i.name.trim().is_empty() {
+                return Err(Error::Invalid("the name is empty".into()));
+            }
+            Ok((json!({ "op": "rename", "desktop": i.desktop, "name": i.name }), format!("desktop {} is {}", i.desktop, i.name)))
+        }
+        WINDOW_MOVE => {
+            let i: MoveInput = input(command, payload)?;
+            let mut r = json!({ "op": "move", "desktop": i.desktop, "follow": i.follow });
+            if let Some(w) = &i.window {
+                r["window"] = json!(w);
+            }
+            let which = i.window.as_deref().map_or("the focused window".to_string(), |w| format!("window {w}"));
+            Ok((r, format!("{which} is on desktop {}", i.desktop)))
+        }
+        PROFILE_SET => {
+            let i: ProfileInput = input(command, payload)?;
+            let line = if i.profile == "auto" { "the profile is chosen automatically".to_string() } else { format!("the profile is {}", i.profile) };
+            Ok((json!({ "op": "profile", "name": i.profile }), line))
+        }
+        other => Err(Error::Invalid(format!("{other} is not a command of {PLUGIN}"))),
+    }
+}
+
+/// How alarming a notice is, by its level.
+pub fn severity(level: &str) -> u8 {
+    match level {
+        "error" => 60,
+        "warn" => 40,
+        _ => 10,
+    }
+}
+
+pub trait Acts {
+    fn answer(&self, q: &Question, payload: Vec<u8>) -> impl std::future::Future<Output = Result<(), yoke_sdk::base::Error>>;
+    fn fail(&self, q: &Question, code: &str, message: &str) -> impl std::future::Future<Output = Result<(), yoke_sdk::base::Error>>;
+    fn ack(&self, c: &Command, outcome: Outcome, line: &str) -> impl std::future::Future<Output = Result<(), yoke_sdk::base::Error>>;
+    /// An occurrence, its facts as JSON in its detail.
+    fn report(&self, occurrence: &str, severity: u8, line: &str, detail: Value) -> impl std::future::Future<Output = Result<(), yoke_sdk::base::Error>>;
+    fn emit(&self, stream: &str, payload: Vec<u8>) -> impl std::future::Future<Output = Result<(), yoke_sdk::base::Error>>;
+}
+
+impl Acts for Unit {
+    async fn answer(&self, q: &Question, payload: Vec<u8>) -> Result<(), yoke_sdk::base::Error> {
+        Unit::answer(self, q, payload).await
+    }
+    async fn fail(&self, q: &Question, code: &str, message: &str) -> Result<(), yoke_sdk::base::Error> {
+        Unit::fail(self, &q.id, code, message).await
+    }
+    async fn ack(&self, c: &Command, outcome: Outcome, line: &str) -> Result<(), yoke_sdk::base::Error> {
+        Unit::ack(self, c, outcome, line).await
+    }
+    async fn report(&self, occurrence: &str, severity: u8, line: &str, detail: Value) -> Result<(), yoke_sdk::base::Error> {
+        Unit::report(self, occurrence, Some(Severity::of(severity)), line, detail.to_string().into_bytes()).await
+    }
+    async fn emit(&self, stream: &str, payload: Vec<u8>) -> Result<(), yoke_sdk::base::Error> {
+        Unit::emit(self, stream, payload).await
+    }
+}
+
+struct Status {
+    sequence: u64,
+    body: Value,
+    at: u64,
+}
+
+impl Status {
+    fn record(&self) -> Value {
+        let mut v = json!({ "schema": SCHEMA, "sequence": self.sequence, "at": self.at });
+        if let (Some(v), Some(body)) = (v.as_object_mut(), self.body.as_object()) {
+            v.extend(body.clone());
+        }
+        v
+    }
+}
+
+pub struct Desktops {
+    hyprland: Mutex<Option<Arc<dyn Hyprland>>>,
+    status: Mutex<Status>,
+    flows: AtomicBool,
+}
+
+impl Desktops {
+    pub fn new() -> Arc<Desktops> {
+        Arc::new(Desktops {
+            hyprland: Mutex::new(None),
+            status: Mutex::new(Status { sequence: 0, body: Value::Null, at: now_ms() }),
+            flows: AtomicBool::new(false),
+        })
+    }
+
+    /// The instance found, or none where Hyprland went away.
+    pub fn attach(&self, hyprland: Option<Arc<dyn Hyprland>>) {
+        *self.hyprland.lock().unwrap() = hyprland;
+    }
+
+    fn hyprland(&self) -> Result<Arc<dyn Hyprland>, Error> {
+        self.hyprland.lock().unwrap().clone().ok_or_else(|| Error::Unavailable("Hyprland is not running".into()))
+    }
+
+    /// Reads hyprland-vdm's state.
+    pub async fn read(&self) -> Value {
+        let h = match self.hyprland() {
+            Ok(h) => h,
+            Err(e) => return unavailable(&message(&e)),
+        };
+        let status = match h.request("j/vdstatus").await {
+            Ok(a) => a,
+            Err(e) => return unavailable(&e.to_string()),
+        };
+        let Ok(status) = serde_json::from_str::<Value>(&status) else {
+            return unavailable("hyprland-vdm is not loaded in Hyprland");
+        };
+        if let Some(e) = status["error"].as_str() {
+            return unavailable(&format!("hyprland-vdm: {e}"));
+        }
+        if status["api"].as_u64() != Some(API) {
+            return unavailable(&format!("hyprland-vdm speaks interface {}, this Plugin speaks {API}", status["api"]));
+        }
+        let parsed = |a: Result<String, _>| a.ok().and_then(|a| serde_json::from_str::<Value>(&a).ok()).unwrap_or(Value::Null);
+        let windows = parsed(h.request("j/vdwindows").await);
+        let profile = parsed(h.request("j/vdprofile").await);
+        body(&status, &windows, &profile)
+    }
+
+    /// Reads everything again and says what changed: the record counted, and emitted where it flows.
+    /// The first reading counts as sequence 1. Returns the unit's health where availability changed.
+    pub async fn refresh(&self, u: &impl Acts) -> (Result<(), yoke_sdk::base::Error>, Option<(u8, String)>) {
+        let next = self.read().await;
+        let (record, health) = {
+            let mut status = self.status.lock().unwrap();
+            if status.body == next {
+                return (Ok(()), None);
+            }
+            let was = status.body["available"].clone();
+            status.body = next.clone();
+            status.sequence += 1;
+            status.at = now_ms();
+            let health = (was != next["available"]).then(|| match next["reason"].as_str() {
+                None => (0, "hyprland-vdm answers".to_string()),
+                Some(reason) => (50, reason.to_string()),
+            });
+            (status.record(), health)
+        };
+        let emitted = if self.flows.load(Ordering::Relaxed) { u.emit(STATUS, record.to_string().into_bytes()).await } else { Ok(()) };
+        (emitted, health)
+    }
+
+    /// A stream was activated: it is given the present record at once.
+    pub async fn activated(&self, u: &impl Acts, stream: &str) -> Result<(), yoke_sdk::base::Error> {
+        if stream != STATUS {
+            return Ok(());
+        }
+        self.flows.store(true, Ordering::Relaxed);
+        let record = self.status.lock().unwrap().record();
+        u.emit(STATUS, record.to_string().into_bytes()).await
+    }
+
+    pub fn stopped(&self, stream: &str) {
+        if stream == STATUS {
+            self.flows.store(false, Ordering::Relaxed);
+        }
+    }
+
+    pub fn answer(&self, query: &str, payload: &[u8]) -> Result<Vec<u8>, Error> {
+        let _: NoInput = input(query, payload)?;
+        match query {
+            STATUS => Ok(self.status.lock().unwrap().record().to_string().into_bytes()),
+            other => Err(Error::Invalid(format!("{other} is not a question of {PLUGIN}"))),
+        }
+    }
+
+    pub async fn act(&self, command: &str, payload: &[u8]) -> Result<String, Error> {
+        let (r, line) = request(command, payload)?;
+        let h = self.hyprland()?;
+        let answer = h.request(&format!("j/vdctl {r}")).await.map_err(|e| Error::Unavailable(e.to_string()))?;
+        let queued = outcome(&answer)?;
+        Ok(if queued { format!("{line}, once the outputs settle") } else { line })
+    }
+
+    /// A notice of hyprland-vdm: a desktop notification, and the occurrence.
+    pub async fn notice(&self, u: &impl Acts, n: &dyn Notifier, payload: &Value) -> Result<(), yoke_sdk::base::Error> {
+        let level = payload["level"].as_str().unwrap_or("info");
+        let text = payload["message"].as_str().unwrap_or("");
+        if let Err(e) = n.notify(level, text).await {
+            eprintln!("hyprland-vdm: the notice is not shown: {e}");
+        }
+        let detail = json!({ "schema": SCHEMA, "level": level, "code": payload["code"], "message": text });
+        u.report(NOTICE, severity(level), text, detail).await
+    }
+}
+
+pub async fn handle(u: &impl Acts, event: &Event, d: &Desktops) -> Result<(), yoke_sdk::base::Error> {
+    match event {
+        Event::Question(q) if QUERIES.contains(&q.r#type.as_str()) => match d.answer(&q.r#type, &q.payload) {
+            Ok(answer) => u.answer(q, answer).await,
+            Err(e) => u.fail(q, code(&e), &message(&e)).await,
+        },
+        Event::Command(c) if COMMANDS.contains(&c.r#type.as_str()) => {
+            match tokio::time::timeout(COMMAND_WAIT, d.act(&c.r#type, &c.payload)).await {
+                Ok(Ok(line)) => u.ack(c, Outcome::Done, &line).await,
+                Ok(Err(e)) => u.ack(c, Outcome::Failed, &format!("{}: {}", code(&e), message(&e))).await,
+                Err(_) => u.ack(c, Outcome::Failed, "backend: Hyprland did not answer").await,
+            }
+        }
+        _ => Ok(()),
+    }
+}

@@ -1,0 +1,11 @@
+model: 1
+id: io.github.davboot01.vdm-try
+version: 0.1.0
+arch: x86_64
+core: ">=0.5"
+units:
+  desktops:
+    kind: plugin
+    plugin: io.github.davboot01.hyprland-vdm
+    exec: components/plugins/desktops
+    digest: sha256:44c15afcbb184bceacb7956d9eea4ab329b146c15da9f95999c0aabcd186734a

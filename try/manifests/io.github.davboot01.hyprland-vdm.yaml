@@ -1,0 +1,36 @@
+manifest: 1
+id: io.github.davboot01.hyprland-vdm
+protocol: 1
+streams:
+  - id: desktops.status
+commands:
+  - id: desktops.switch
+  - id: desktops.rename
+  - id: desktops.window.move
+  - id: desktops.profile.set
+queries:
+  - id: desktops.status
+occurrences:
+  - id: desktops.notice
+capabilities:
+  - name: query.desktops.status.answer
+    governs:
+      query: desktops.status
+  - name: command.desktops.switch.accept
+    governs:
+      command: desktops.switch
+  - name: command.desktops.rename.accept
+    governs:
+      command: desktops.rename
+  - name: command.desktops.window.move.accept
+    governs:
+      command: desktops.window.move
+  - name: command.desktops.profile.set.accept
+    governs:
+      command: desktops.profile.set
+  - name: stream.desktops.status.publish
+    governs:
+      stream: desktops.status
+  - name: event.desktops.notice.report
+    governs:
+      occurrence: desktops.notice
