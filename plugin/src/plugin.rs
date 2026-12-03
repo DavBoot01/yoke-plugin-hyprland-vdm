@@ -2,7 +2,8 @@
 //!
 //! - **`desktops.status` is a question and a stream of the same record**, with a sequence: the desktops
 //!   with their names and how many windows each holds, the groups with their active desktop and the one
-//!   shown before, the slots, the monitor profile, the profiles that can be forced and the laptop's lid. A client that subscribes and then asks holds
+//!   shown before, the slots, the monitor profile, the profiles that can be forced, the laptop's lid and the
+//!   session (how many reopened windows still wait for their place). A client that subscribes and then asks holds
 //!   the present state, and drops what the stream brings at or below the sequence it was answered with.
 //!   The record is read again whenever hyprland-vdm says something changed, and counted only when it did.
 //! - **`desktops.windows` is a question and a stream too**, with a sequence of its own: every desktop with
@@ -13,7 +14,8 @@
 //!   `reason`), rather than the question failing: a bar shows nothing and waits.
 //! - **The commands are hyprland-vdm's own** (`vdctl` in its JSON form): switching, renaming, moving a
 //!   window (to a desktop, a slot, a position), focusing a window, forcing a profile, creating and
-//!   destroying a desktop. hyprland-vdm's error codes come back as the command's failure.
+//!   destroying a desktop, writing the session or forgetting its places. hyprland-vdm's error codes come
+//!   back as the command's failure.
 //! - **A notice of hyprland-vdm** (`notify_via = "events"`) becomes a desktop notification and the
 //!   occurrence `desktops.notice`, its facts as JSON in its detail.
 
@@ -47,7 +49,8 @@ pub const WINDOW_FOCUS: &str = "desktops.window.focus";
 pub const PROFILE_SET: &str = "desktops.profile.set";
 pub const CREATE: &str = "desktops.create";
 pub const DESTROY: &str = "desktops.destroy";
-pub const COMMANDS: [&str; 7] = [SWITCH, RENAME, WINDOW_MOVE, WINDOW_FOCUS, PROFILE_SET, CREATE, DESTROY];
+pub const SESSION: &str = "desktops.session";
+pub const COMMANDS: [&str; 8] = [SWITCH, RENAME, WINDOW_MOVE, WINDOW_FOCUS, PROFILE_SET, CREATE, DESTROY, SESSION];
 
 pub const STREAMS: [&str; 2] = [STATUS, WINDOWS];
 
@@ -197,6 +200,14 @@ pub struct DestroyInput {
     pub desktop: Option<Value>,
 }
 
+/// `desktops.session`: `"save"` writes the session now, `"forget"` drops the places still waiting for a
+/// window (hyprland-vdm 0.7).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionInput {
+    pub action: String,
+}
+
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
@@ -207,6 +218,7 @@ pub fn unavailable(reason: &str) -> Value {
         "available": false, "reason": reason, "api": null, "count": 0, "min": 0, "max": 0, "dynamic": null,
         "active": null,
         "desktops": [], "groups": [], "slots": [], "profile": null, "profiles": [], "lid": null,
+        "session": null,
     })
 }
 
@@ -214,7 +226,9 @@ pub fn unavailable(reason: &str) -> Value {
 /// compared to decide whether something changed. `active` is the desktop of group `main`, or of the
 /// first group, which is what a single indicator shows. `min`, `max` and `dynamic` come with hyprland-vdm
 /// 0.5; before, the number of desktops is fixed and both bounds are `count`. A group's `previous` and the
-/// `lid` come with 0.6; before, they are `null`.
+/// `lid` come with 0.6; before, they are `null`. The `session` (`file` and the places still `pending`)
+/// comes with 0.7; it is `null` before, and where sessions are off. When it was written is left out: it
+/// changes every second something changes, and would count a change of its own each time.
 pub fn body(status: &Value, windows: &Value, profile: &Value) -> Value {
     let empty = Vec::new();
     let list = |v: &Value| v.as_array().unwrap_or(&empty).clone();
@@ -255,6 +269,11 @@ pub fn body(status: &Value, windows: &Value, profile: &Value) -> Value {
         "min": bound("min"), "max": bound("max"), "dynamic": status["dynamic"], "active": active,
         "desktops": desktops, "groups": groups, "slots": slots, "profile": status["profile"],
         "profiles": list(&profile["profiles"]), "lid": status["lid"],
+        "session": if status["session"].is_object() {
+            json!({ "file": status["session"]["file"], "pending": status["session"]["pending"] })
+        } else {
+            Value::Null
+        },
     })
 }
 
@@ -428,6 +447,15 @@ pub fn request(command: &str, payload: &[u8]) -> Result<(Value, String), Error> 
                 _ => return Err(Error::Invalid("desktop is a number from 1 or \"current\"".into())),
             };
             Ok((json!({ "op": "destroy", "desktop": desktop }), line))
+        }
+        SESSION => {
+            let i: SessionInput = input(command, payload)?;
+            let line = match i.action.as_str() {
+                "save" => "the session was written",
+                "forget" => "the places waiting for a window were forgotten",
+                _ => return Err(Error::Invalid("action is \"save\" or \"forget\"".into())),
+            };
+            Ok((json!({ "op": "session", "action": i.action }), line.into()))
         }
         other => Err(Error::Invalid(format!("{other} is not a command of {PLUGIN}"))),
     }
