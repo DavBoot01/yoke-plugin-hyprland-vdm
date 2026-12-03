@@ -1,13 +1,13 @@
 //! The Plugin: hyprland-vdm's desktops as a question, a stream, commands and an occurrence.
 //!
 //! - **`desktops.status` is a question and a stream of the same record**, with a sequence: the desktops
-//!   with their names and how many windows each holds, the groups with their active desktop, the slots,
-//!   the monitor profile and the profiles that can be forced. A client that subscribes and then asks holds
+//!   with their names and how many windows each holds, the groups with their active desktop and the one
+//!   shown before, the slots, the monitor profile, the profiles that can be forced and the laptop's lid. A client that subscribes and then asks holds
 //!   the present state, and drops what the stream brings at or below the sequence it was answered with.
 //!   The record is read again whenever hyprland-vdm says something changed, and counted only when it did.
 //! - **`desktops.windows` is a question and a stream too**, with a sequence of its own: every desktop with
 //!   the slots it spans, each slot with its output's place and size and the windows on its workspace, at
-//!   their geometry. What an overview needs to draw the desktops as miniatures; the pictures of the windows
+//!   their geometry and the display each goes back to. What an overview needs to draw the desktops as miniatures; the pictures of the windows
 //!   are not in it (a shell captures them itself, by the windows' addresses).
 //! - **Where Hyprland or hyprland-vdm is not there, the record says so** (`available: false` and a
 //!   `reason`), rather than the question failing: a bar shows nothing and waits.
@@ -129,8 +129,8 @@ fn input<T: DeserializeOwned>(what: &str, payload: &[u8]) -> Result<T, Error> {
 #[serde(default, deny_unknown_fields)]
 pub struct NoInput {}
 
-/// `desktops.switch`: a desktop, `"next"` or `"prev"`; the group, or the group of an output; neither is
-/// group `main`.
+/// `desktops.switch`: a desktop, `"next"`, `"prev"` or `"last"` (the desktop shown before, from
+/// hyprland-vdm 0.6); the group, or the group of an output; neither is group `main`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SwitchInput {
@@ -206,14 +206,15 @@ pub fn unavailable(reason: &str) -> Value {
     json!({
         "available": false, "reason": reason, "api": null, "count": 0, "min": 0, "max": 0, "dynamic": null,
         "active": null,
-        "desktops": [], "groups": [], "slots": [], "profile": null, "profiles": [],
+        "desktops": [], "groups": [], "slots": [], "profile": null, "profiles": [], "lid": null,
     })
 }
 
 /// The record's body from hyprland-vdm's answers to `vdstatus`, `vdwindows` and `vdprofile`: what is
 /// compared to decide whether something changed. `active` is the desktop of group `main`, or of the
 /// first group, which is what a single indicator shows. `min`, `max` and `dynamic` come with hyprland-vdm
-/// 0.5; before, the number of desktops is fixed and both bounds are `count`.
+/// 0.5; before, the number of desktops is fixed and both bounds are `count`. A group's `previous` and the
+/// `lid` come with 0.6; before, they are `null`.
 pub fn body(status: &Value, windows: &Value, profile: &Value) -> Value {
     let empty = Vec::new();
     let list = |v: &Value| v.as_array().unwrap_or(&empty).clone();
@@ -231,7 +232,7 @@ pub fn body(status: &Value, windows: &Value, profile: &Value) -> Value {
         .collect();
     let groups: Vec<Value> = list(&status["groups"])
         .iter()
-        .map(|g| json!({ "name": g["name"], "active": g["active"], "slots": g["slots"] }))
+        .map(|g| json!({ "name": g["name"], "active": g["active"], "previous": g["previous"], "slots": g["slots"] }))
         .collect();
     let active = groups
         .iter()
@@ -253,7 +254,7 @@ pub fn body(status: &Value, windows: &Value, profile: &Value) -> Value {
         "available": true, "reason": null, "api": status["api"], "count": status["count"],
         "min": bound("min"), "max": bound("max"), "dynamic": status["dynamic"], "active": active,
         "desktops": desktops, "groups": groups, "slots": slots, "profile": status["profile"],
-        "profiles": list(&profile["profiles"]),
+        "profiles": list(&profile["profiles"]), "lid": status["lid"],
     })
 }
 
@@ -265,7 +266,8 @@ pub fn no_windows(reason: &str) -> Value {
 /// The windows record's body from hyprland-vdm's answers to `vdstatus` and `vdwindows`. Every slot of a
 /// desktop carries its output's place in the layout (`x`, `y`, from `vdstatus`) and its size and scale
 /// (from `vdwindows`), all logical pixels, so that a miniature keeps the monitors where they are; windows
-/// are at their geometry relative to the output, as `vdwindows` gives it.
+/// are at their geometry relative to the output, as `vdwindows` gives it, with the display they go back to
+/// when it returns (`home`, from hyprland-vdm 0.6; `null` otherwise).
 pub fn windows_body(status: &Value, windows: &Value) -> Value {
     let empty = Vec::new();
     let list = |v: &Value| v.as_array().unwrap_or(&empty).clone();
@@ -288,7 +290,7 @@ pub fn windows_body(status: &Value, windows: &Value) -> Value {
                                 "address": w["address"], "class": w["class"], "title": w["title"],
                                 "x": w["x"], "y": w["y"], "w": w["w"], "h": w["h"],
                                 "floating": w["floating"], "fullscreen": w["fullscreen"], "pinned": w["pinned"],
-                                "focus": w["focus"],
+                                "focus": w["focus"], "home": w["home"],
                             })
                         })
                         .collect();
@@ -333,8 +335,8 @@ pub fn request(command: &str, payload: &[u8]) -> Result<(Value, String), Error> 
             let i: SwitchInput = input(command, payload)?;
             let desktop = match &i.desktop {
                 Value::Number(n) if n.as_u64().is_some_and(|n| n >= 1) => i.desktop.clone(),
-                Value::String(s) if s == "next" || s == "prev" => i.desktop.clone(),
-                _ => return Err(Error::Invalid("desktop is a number from 1, \"next\" or \"prev\"".into())),
+                Value::String(s) if s == "next" || s == "prev" || s == "last" => i.desktop.clone(),
+                _ => return Err(Error::Invalid("desktop is a number from 1, \"next\", \"prev\" or \"last\"".into())),
             };
             let mut r = json!({ "op": "switch", "desktop": desktop });
             let whose = match (i.group, i.output) {
@@ -350,6 +352,7 @@ pub fn request(command: &str, payload: &[u8]) -> Result<(Value, String), Error> 
                 (None, None) => String::new(),
             };
             let to = match &desktop {
+                Value::String(s) if s == "last" => "the previous desktop".to_string(),
                 Value::String(s) => format!("the {s} desktop"),
                 d => format!("desktop {d}"),
             };
