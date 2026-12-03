@@ -12,6 +12,7 @@ commands:
   - id: desktops.profile.set
   - id: desktops.create
   - id: desktops.destroy
+  - id: desktops.session
 queries:
   - id: desktops.status
   - id: desktops.windows
@@ -45,6 +46,9 @@ capabilities:
   - name: command.desktops.destroy.accept
     governs:
       command: desktops.destroy
+  - name: command.desktops.session.accept
+    governs:
+      command: desktops.session
   - name: stream.desktops.status.publish
     governs:
       stream: desktops.status

@@ -41,6 +41,7 @@ impl Fake {
             ],
             "reserved": [],
             "lid": { "output": "embedded", "closed": true, "source": "device" },
+            "session": { "file": "/home/u/.local/state/hyprland-vdm/session.json", "saved_at": 1796323753000_u64, "pending": 2 },
         })
     }
 
@@ -186,6 +187,7 @@ async fn the_status_has_the_desktops_their_windows_and_the_profiles() {
     assert_eq!(s["profiles"][1], json!({ "name": "work", "applicable": false }));
     assert_eq!(s["groups"][0]["previous"], 4);
     assert_eq!(s["lid"], json!({ "output": "embedded", "closed": true, "source": "device" }));
+    assert_eq!(s["session"], json!({ "file": "/home/u/.local/state/hyprland-vdm/session.json", "pending": 2 }), "not when it was written");
 }
 
 #[tokio::test]
@@ -257,6 +259,8 @@ async fn commands_become_vdctl_requests() {
         (DESTROY, "", r#"j/vdctl {"desktop":"current","op":"destroy"}"#, "the current desktop was removed"),
         (DESTROY, r#"{"desktop":"current"}"#, r#"j/vdctl {"desktop":"current","op":"destroy"}"#, "the current desktop was removed"),
         (DESTROY, r#"{"desktop":4}"#, r#"j/vdctl {"desktop":4,"op":"destroy"}"#, "desktop 4 was removed"),
+        (SESSION, r#"{"action":"save"}"#, r#"j/vdctl {"action":"save","op":"session"}"#, "the session was written"),
+        (SESSION, r#"{"action":"forget"}"#, r#"j/vdctl {"action":"forget","op":"session"}"#, "the places waiting for a window were forgotten"),
     ] {
         handle(&core, &command(cmd, payload), &d).await.unwrap();
         assert_eq!(fake.asked.lock().unwrap().pop().unwrap(), request);
@@ -278,7 +282,7 @@ async fn create_says_which_desktop_it_added() {
     assert_eq!(core.take(), vec!["ack Failed: not_applicable: the number of desktops is managed by dynamic"]);
 
     let asked = fake.asked.lock().unwrap().len();
-    for (cmd, payload) in [(CREATE, r#"{"name":" "}"#), (CREATE, r#"{"name":3}"#), (DESTROY, r#"{"desktop":0}"#), (DESTROY, r#"{"desktop":"last"}"#), (DESTROY, r#"{"desktop":2,"follow":true}"#)] {
+    for (cmd, payload) in [(CREATE, r#"{"name":" "}"#), (CREATE, r#"{"name":3}"#), (DESTROY, r#"{"desktop":0}"#), (DESTROY, r#"{"desktop":"last"}"#), (DESTROY, r#"{"desktop":2,"follow":true}"#), (SESSION, r#"{"action":"drop"}"#), (SESSION, "{}")] {
         handle(&core, &command(cmd, payload), &d).await.unwrap();
         assert!(core.take()[0].starts_with("ack Failed: invalid: "), "{cmd} {payload}");
     }
