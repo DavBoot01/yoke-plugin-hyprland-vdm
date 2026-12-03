@@ -5,10 +5,15 @@
 //!   the monitor profile and the profiles that can be forced. A client that subscribes and then asks holds
 //!   the present state, and drops what the stream brings at or below the sequence it was answered with.
 //!   The record is read again whenever hyprland-vdm says something changed, and counted only when it did.
+//! - **`desktops.windows` is a question and a stream too**, with a sequence of its own: every desktop with
+//!   the slots it spans, each slot with its output's place and size and the windows on its workspace, at
+//!   their geometry. What an overview needs to draw the desktops as miniatures; the pictures of the windows
+//!   are not in it (a shell captures them itself, by the windows' addresses).
 //! - **Where Hyprland or hyprland-vdm is not there, the record says so** (`available: false` and a
 //!   `reason`), rather than the question failing: a bar shows nothing and waits.
 //! - **The commands are hyprland-vdm's own** (`vdctl` in its JSON form): switching, renaming, moving a
-//!   window, forcing a profile, creating and destroying a desktop. hyprland-vdm's error codes come back as the command's failure.
+//!   window (to a desktop, a slot, a position), focusing a window, forcing a profile, creating and
+//!   destroying a desktop. hyprland-vdm's error codes come back as the command's failure.
 //! - **A notice of hyprland-vdm** (`notify_via = "events"`) becomes a desktop notification and the
 //!   occurrence `desktops.notice`, its facts as JSON in its detail.
 
@@ -32,17 +37,19 @@ pub const SCHEMA: u32 = 1;
 pub const API: u64 = 1;
 
 pub const STATUS: &str = "desktops.status";
-pub const QUERIES: [&str; 1] = [STATUS];
+pub const WINDOWS: &str = "desktops.windows";
+pub const QUERIES: [&str; 2] = [STATUS, WINDOWS];
 
 pub const SWITCH: &str = "desktops.switch";
 pub const RENAME: &str = "desktops.rename";
 pub const WINDOW_MOVE: &str = "desktops.window.move";
+pub const WINDOW_FOCUS: &str = "desktops.window.focus";
 pub const PROFILE_SET: &str = "desktops.profile.set";
 pub const CREATE: &str = "desktops.create";
 pub const DESTROY: &str = "desktops.destroy";
-pub const COMMANDS: [&str; 6] = [SWITCH, RENAME, WINDOW_MOVE, PROFILE_SET, CREATE, DESTROY];
+pub const COMMANDS: [&str; 7] = [SWITCH, RENAME, WINDOW_MOVE, WINDOW_FOCUS, PROFILE_SET, CREATE, DESTROY];
 
-pub const STREAMS: [&str; 1] = [STATUS];
+pub const STREAMS: [&str; 2] = [STATUS, WINDOWS];
 
 pub const NOTICE: &str = "desktops.notice";
 pub const OCCURRENCES: [&str; 1] = [NOTICE];
@@ -62,6 +69,8 @@ pub fn declaration() -> Declaration {
         streams: vec![
             // A desktop change is not one a bar may miss.
             Stream { id: STATUS.into(), tolerates_loss: false, tolerates_reorder: false, max_frame: 0 },
+            // Nor is a window that went elsewhere, for an overview that is open.
+            Stream { id: WINDOWS.into(), tolerates_loss: false, tolerates_reorder: false, max_frame: 0 },
         ],
         occurrences: OCCURRENCES.iter().map(|o| o.to_string()).collect(),
         capabilities: QUERIES
@@ -139,7 +148,8 @@ pub struct RenameInput {
     pub name: String,
 }
 
-/// `desktops.window.move`: the focused window, or the one at `window`, onto a desktop.
+/// `desktops.window.move`: the focused window, or the one at `window`, onto a desktop; onto a slot, or the
+/// slot of an output, or else the slot it is on; a floating window at `x`, `y`, relative to the output.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MoveInput {
@@ -147,7 +157,22 @@ pub struct MoveInput {
     #[serde(default)]
     pub window: Option<String>,
     #[serde(default)]
+    pub slot: Option<u32>,
+    #[serde(default)]
+    pub output: Option<String>,
+    #[serde(default)]
+    pub x: Option<f64>,
+    #[serde(default)]
+    pub y: Option<f64>,
+    #[serde(default)]
     pub follow: bool,
+}
+
+/// `desktops.window.focus`: a window, by address; its group switches to its desktop.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FocusInput {
+    pub window: String,
 }
 
 /// `desktops.profile.set`: a profile's name, or `"auto"`.
@@ -232,6 +257,61 @@ pub fn body(status: &Value, windows: &Value, profile: &Value) -> Value {
     })
 }
 
+/// The windows record's body where there is nothing to read.
+pub fn no_windows(reason: &str) -> Value {
+    json!({ "available": false, "reason": reason, "desktops": [] })
+}
+
+/// The windows record's body from hyprland-vdm's answers to `vdstatus` and `vdwindows`. Every slot of a
+/// desktop carries its output's place in the layout (`x`, `y`, from `vdstatus`) and its size and scale
+/// (from `vdwindows`), all logical pixels, so that a miniature keeps the monitors where they are; windows
+/// are at their geometry relative to the output, as `vdwindows` gives it.
+pub fn windows_body(status: &Value, windows: &Value) -> Value {
+    let empty = Vec::new();
+    let list = |v: &Value| v.as_array().unwrap_or(&empty).clone();
+    let declared = list(&status["slots"]);
+    let active: HashMap<String, Value> =
+        list(&status["groups"]).iter().filter_map(|g| Some((g["name"].as_str()?.to_string(), g["active"].clone()))).collect();
+    let desktops: Vec<Value> = list(&windows["desktops"])
+        .iter()
+        .map(|d| {
+            let slots: Vec<Value> = list(&d["slots"])
+                .iter()
+                .map(|s| {
+                    let decl = declared.iter().find(|x| x["slot"] == s["slot"] && x["connector"] == s["connector"]);
+                    let at = |k: &str| decl.map_or(json!(0), |x| x["geometry"][k].clone());
+                    let out = &s["output"];
+                    let windows: Vec<Value> = list(&s["windows"])
+                        .iter()
+                        .map(|w| {
+                            json!({
+                                "address": w["address"], "class": w["class"], "title": w["title"],
+                                "x": w["x"], "y": w["y"], "w": w["w"], "h": w["h"],
+                                "floating": w["floating"], "fullscreen": w["fullscreen"], "pinned": w["pinned"],
+                                "focus": w["focus"],
+                            })
+                        })
+                        .collect();
+                    json!({
+                        "slot": s["slot"], "connector": s["connector"],
+                        "output": decl.map_or(Value::Null, |x| x["output"].clone()),
+                        "group": s["group"], "static": s["static"], "workspace": s["workspace"], "active": s["active"],
+                        "geometry": { "x": at("x"), "y": at("y"), "w": out["w"], "h": out["h"], "scale": out["scale"] },
+                        "reserved": out["reserved"],
+                        "windows": windows,
+                    })
+                })
+                .collect();
+            let index = &d["index"];
+            let shown = slots.iter().any(|s| {
+                s["static"] != true && s["group"].as_str().and_then(|g| active.get(g)).is_some_and(|a| a == index)
+            });
+            json!({ "index": index, "name": d["name"], "active": shown, "slots": slots })
+        })
+        .collect();
+    json!({ "available": true, "reason": null, "desktops": desktops })
+}
+
 /// What hyprland-vdm answered a command: whether it was queued behind an output change.
 pub fn outcome(answer: &str) -> Result<bool, Error> {
     let Ok(v) = serde_json::from_str::<Value>(answer) else {
@@ -284,12 +364,42 @@ pub fn request(command: &str, payload: &[u8]) -> Result<(Value, String), Error> 
         }
         WINDOW_MOVE => {
             let i: MoveInput = input(command, payload)?;
+            if i.desktop == 0 {
+                return Err(Error::Invalid("desktop is a number from 1".into()));
+            }
             let mut r = json!({ "op": "move", "desktop": i.desktop, "follow": i.follow });
             if let Some(w) = &i.window {
                 r["window"] = json!(w);
             }
+            let onto = match (i.slot, &i.output) {
+                (Some(_), Some(_)) => return Err(Error::Invalid("give a slot or an output, not both".into())),
+                (Some(n), None) => {
+                    r["slot"] = json!(n);
+                    format!(", slot {n}")
+                }
+                (None, Some(o)) => {
+                    r["output"] = json!(o);
+                    format!(", on {o}")
+                }
+                (None, None) => String::new(),
+            };
+            match (i.x, i.y) {
+                (Some(x), Some(y)) => {
+                    r["x"] = json!(x);
+                    r["y"] = json!(y);
+                }
+                (None, None) => {}
+                _ => return Err(Error::Invalid("x and y go together".into())),
+            }
             let which = i.window.as_deref().map_or("the focused window".to_string(), |w| format!("window {w}"));
-            Ok((r, format!("{which} is on desktop {}", i.desktop)))
+            Ok((r, format!("{which} is on desktop {}{onto}", i.desktop)))
+        }
+        WINDOW_FOCUS => {
+            let i: FocusInput = input(command, payload)?;
+            if i.window.trim().is_empty() {
+                return Err(Error::Invalid("the window is empty".into()));
+            }
+            Ok((json!({ "op": "focus", "window": i.window }), format!("window {} has the focus", i.window)))
         }
         PROFILE_SET => {
             let i: ProfileInput = input(command, payload)?;
@@ -377,19 +487,47 @@ impl Status {
     }
 }
 
-pub struct Desktops {
-    hyprland: Mutex<Option<Arc<dyn Hyprland>>>,
+/// One record and whether its stream flows.
+struct Record {
     status: Mutex<Status>,
     flows: AtomicBool,
 }
 
+impl Record {
+    fn new() -> Record {
+        Record { status: Mutex::new(Status { sequence: 0, body: Value::Null, at: now_ms() }), flows: AtomicBool::new(false) }
+    }
+
+    /// Takes the body read; the record counted, where it changed.
+    fn take(&self, next: Value) -> Option<Value> {
+        let mut status = self.status.lock().unwrap();
+        if status.body == next {
+            return None;
+        }
+        status.body = next;
+        status.sequence += 1;
+        status.at = now_ms();
+        Some(status.record())
+    }
+}
+
+pub struct Desktops {
+    hyprland: Mutex<Option<Arc<dyn Hyprland>>>,
+    status: Record,
+    windows: Record,
+}
+
 impl Desktops {
     pub fn new() -> Arc<Desktops> {
-        Arc::new(Desktops {
-            hyprland: Mutex::new(None),
-            status: Mutex::new(Status { sequence: 0, body: Value::Null, at: now_ms() }),
-            flows: AtomicBool::new(false),
-        })
+        Arc::new(Desktops { hyprland: Mutex::new(None), status: Record::new(), windows: Record::new() })
+    }
+
+    fn record(&self, stream: &str) -> Option<&Record> {
+        match stream {
+            STATUS => Some(&self.status),
+            WINDOWS => Some(&self.windows),
+            _ => None,
+        }
     }
 
     /// The instance found, or none where Hyprland went away.
@@ -401,75 +539,75 @@ impl Desktops {
         self.hyprland.lock().unwrap().clone().ok_or_else(|| Error::Unavailable("Hyprland is not running".into()))
     }
 
-    /// Reads hyprland-vdm's state.
-    pub async fn read(&self) -> Value {
+    /// Reads hyprland-vdm's state: the status record's body and the windows record's.
+    pub async fn read(&self) -> (Value, Value) {
+        let missing = |reason: &str| (unavailable(reason), no_windows(reason));
         let h = match self.hyprland() {
             Ok(h) => h,
-            Err(e) => return unavailable(&message(&e)),
+            Err(e) => return missing(&message(&e)),
         };
         let status = match h.request("j/vdstatus").await {
             Ok(a) => a,
-            Err(e) => return unavailable(&e.to_string()),
+            Err(e) => return missing(&e.to_string()),
         };
         let Ok(status) = serde_json::from_str::<Value>(&status) else {
-            return unavailable("hyprland-vdm is not loaded in Hyprland");
+            return missing("hyprland-vdm is not loaded in Hyprland");
         };
         if let Some(e) = status["error"].as_str() {
-            return unavailable(&format!("hyprland-vdm: {e}"));
+            return missing(&format!("hyprland-vdm: {e}"));
         }
         if status["api"].as_u64() != Some(API) {
-            return unavailable(&format!("hyprland-vdm speaks interface {}, this Plugin speaks {API}", status["api"]));
+            return missing(&format!("hyprland-vdm speaks interface {}, this Plugin speaks {API}", status["api"]));
         }
         let parsed = |a: Result<String, _>| a.ok().and_then(|a| serde_json::from_str::<Value>(&a).ok()).unwrap_or(Value::Null);
         let windows = parsed(h.request("j/vdwindows").await);
         let profile = parsed(h.request("j/vdprofile").await);
-        body(&status, &windows, &profile)
+        (body(&status, &windows, &profile), windows_body(&status, &windows))
     }
 
     /// Reads everything again and says what changed: the record counted, and emitted where it flows.
     /// The first reading counts as sequence 1. Returns the unit's health where availability changed.
     pub async fn refresh(&self, u: &impl Acts) -> (Result<(), yoke_sdk::base::Error>, Option<(u8, String)>) {
-        let next = self.read().await;
-        let (record, health) = {
-            let mut status = self.status.lock().unwrap();
-            if status.body == next {
-                return (Ok(()), None);
+        let (next, windows) = self.read().await;
+        let was = self.status.status.lock().unwrap().body["available"].clone();
+        let health = (was != next["available"]).then(|| match next["reason"].as_str() {
+            None => (0, "hyprland-vdm answers".to_string()),
+            Some(reason) => (50, reason.to_string()),
+        });
+        let mut emitted = Ok(());
+        for (stream, record, body) in [(STATUS, &self.status, next), (WINDOWS, &self.windows, windows)] {
+            if let Some(r) = record.take(body) {
+                if record.flows.load(Ordering::Relaxed) {
+                    if let Err(e) = u.emit(stream, r.to_string().into_bytes()).await {
+                        emitted = Err(e);
+                    }
+                }
             }
-            let was = status.body["available"].clone();
-            status.body = next.clone();
-            status.sequence += 1;
-            status.at = now_ms();
-            let health = (was != next["available"]).then(|| match next["reason"].as_str() {
-                None => (0, "hyprland-vdm answers".to_string()),
-                Some(reason) => (50, reason.to_string()),
-            });
-            (status.record(), health)
-        };
-        let emitted = if self.flows.load(Ordering::Relaxed) { u.emit(STATUS, record.to_string().into_bytes()).await } else { Ok(()) };
+        }
         (emitted, health)
     }
 
     /// A stream was activated: it is given the present record at once.
     pub async fn activated(&self, u: &impl Acts, stream: &str) -> Result<(), yoke_sdk::base::Error> {
-        if stream != STATUS {
+        let Some(record) = self.record(stream) else {
             return Ok(());
-        }
-        self.flows.store(true, Ordering::Relaxed);
-        let record = self.status.lock().unwrap().record();
-        u.emit(STATUS, record.to_string().into_bytes()).await
+        };
+        record.flows.store(true, Ordering::Relaxed);
+        let r = record.status.lock().unwrap().record();
+        u.emit(stream, r.to_string().into_bytes()).await
     }
 
     pub fn stopped(&self, stream: &str) {
-        if stream == STATUS {
-            self.flows.store(false, Ordering::Relaxed);
+        if let Some(record) = self.record(stream) {
+            record.flows.store(false, Ordering::Relaxed);
         }
     }
 
     pub fn answer(&self, query: &str, payload: &[u8]) -> Result<Vec<u8>, Error> {
         let _: NoInput = input(query, payload)?;
-        match query {
-            STATUS => Ok(self.status.lock().unwrap().record().to_string().into_bytes()),
-            other => Err(Error::Invalid(format!("{other} is not a question of {PLUGIN}"))),
+        match self.record(query) {
+            Some(record) => Ok(record.status.lock().unwrap().record().to_string().into_bytes()),
+            None => Err(Error::Invalid(format!("{query} is not a question of {PLUGIN}"))),
         }
     }
 

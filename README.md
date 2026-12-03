@@ -4,18 +4,20 @@ A Yoke Plugin for the virtual desktops of [hyprland-vdm](https://github.com/DavB
 
 | | |
 | --- | --- |
-| questions | `desktops.status`: the desktops with their names and how many windows each holds, the groups with their active desktop, the slots, the monitor profile and the profiles that can be forced, the bounds of the number of desktops (`min`, `max`) and whether spare desktops manage it (`dynamic`), with its sequence |
-| commands | `desktops.switch` `{"desktop": 3 \| "next" \| "prev", "group"?: "…", "output"?: "…"}`, `desktops.rename` `{"desktop", "name"}`, `desktops.window.move` `{"desktop", "window"?, "follow"?}`, `desktops.profile.set` `{"profile": "<name>" \| "auto"}`, `desktops.create` `{"name"?}`, `desktops.destroy` `{"desktop"?: 3 \| "current"}` |
-| streams | `desktops.status`: every change, none lost |
+| questions | `desktops.status`: the desktops with their names and how many windows each holds, the groups with their active desktop, the slots, the monitor profile and the profiles that can be forced, the bounds of the number of desktops (`min`, `max`) and whether spare desktops manage it (`dynamic`), with its sequence; `desktops.windows`: every desktop, whether it shows, and the slots it spans, each with its connector, output declaration, workspace, the output's place and size in the layout (`geometry`: `x`, `y`, `w`, `h`, `scale`, logical pixels) and `reserved` area, and the windows on it (`address`, `class`, `title`, `x`, `y`, `w`, `h` relative to the output, `floating`, `fullscreen`, `pinned`, `focus`), with a sequence of its own |
+| commands | `desktops.switch` `{"desktop": 3 \| "next" \| "prev", "group"?: "…", "output"?: "…"}`, `desktops.rename` `{"desktop", "name"}`, `desktops.window.move` `{"desktop", "window"?, "slot"? \| "output"?, "x"?, "y"?, "follow"?}`, `desktops.window.focus` `{"window"}`, `desktops.profile.set` `{"profile": "<name>" \| "auto"}`, `desktops.create` `{"name"?}`, `desktops.destroy` `{"desktop"?: 3 \| "current"}` |
+| streams | `desktops.status` and `desktops.windows`: every change, none lost |
 | occurrences | `desktops.notice`: a notice of hyprland-vdm (10 info, 40 warn, 60 error), its level, code and message in its detail |
 
 Every payload is JSON and states `schema`; a question takes `{}`.
 
-**An interface that attaches late** subscribes to `desktops.status`, then asks it, and drops what the stream brings at or below the sequence it was answered with.
+**An interface that attaches late** subscribes to `desktops.status` (or `desktops.windows`), then asks it, and drops what the stream brings at or below the sequence it was answered with.
 
 **Where Hyprland or hyprland-vdm is not there**, the status says so with `available: false` and a `reason`, and the unit's health says the same; commands are failed as `unavailable`. Loading hyprland-vdm, or a new Hyprland, brings it back without restarting the unit.
 
 **Commands are hyprland-vdm's own** (`vdctl` in its JSON form), and its error codes come back as the command's failure: `invalid`, `not_found`, `not_applicable`, `unavailable`. A command that arrives while outputs are changing is done once they settle.
+
+**Windows** are moved by address: `desktops.window.move` puts one on a desktop, on the slot given (or the slot of an output), otherwise on the slot it is on; a floating window moved with `x` and `y` is placed there, relative to the destination output. `desktops.window.focus` focuses a window, switching its group to its desktop. The windows record carries no pictures: a shell that shows miniatures captures the windows itself, matching them by address. hyprland-vdm says when windows open, close, move between workspaces or change floating or fullscreen state; a move or resize with the pointer, or a new title, shows at the next change.
 
 **Creating and destroying desktops** works where the number of desktops is variable (`min` below `max`) and not managed by spare desktops (`dynamic` is `null`); otherwise hyprland-vdm refuses it as `not_applicable`. `desktops.create` adds a desktop at the end, and its acknowledgement names it ("desktop 6 was added"). `desktops.destroy` removes one, the current desktop by default: its windows go to the previous desktop and the following ones are renumbered, which the status stream shows.
 

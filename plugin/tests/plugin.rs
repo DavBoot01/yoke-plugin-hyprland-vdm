@@ -36,19 +36,31 @@ impl Fake {
             "desktops": names.iter().enumerate().map(|(i, n)| json!({ "index": i + 1, "name": n })).collect::<Vec<_>>(),
             "groups": [{ "name": "main", "active": *self.active.lock().unwrap(), "slots": [0, 1] }],
             "slots": [
-                { "slot": 0, "connector": "DP-4", "output": "home_1", "group": "main", "static": false, "binding": "slot", "lane": 0, "workspace": 1, "geometry": {} },
-                { "slot": 1, "connector": "DP-3", "output": "home_2", "group": "main", "static": false, "binding": "slot", "lane": 1, "workspace": 101, "geometry": {} },
+                { "slot": 0, "connector": "DP-4", "output": "home_1", "group": "main", "static": false, "binding": "slot", "lane": 0, "workspace": 1, "geometry": { "x": 0, "y": 0, "w": 2560, "h": 1440, "scale": 1.0, "transform": 0 } },
+                { "slot": 1, "connector": "DP-3", "output": "home_2", "group": "main", "static": false, "binding": "slot", "lane": 1, "workspace": 101, "geometry": { "x": 2560, "y": 0, "w": 2560, "h": 1440, "scale": 1.0, "transform": 0 } },
             ],
             "reserved": [],
         })
     }
 
     fn windows() -> Value {
-        let slot = |n: usize| json!({ "slot": 0, "windows": vec![json!({ "address": "0x1" }); n] });
+        let slot = |desktop: u32, i: u32, n: usize| {
+            let window = json!({
+                "address": format!("0x{desktop}{i}"), "class": "kitty", "title": "shell", "x": 8.0, "y": 52.0,
+                "w": 1268.0, "h": 1380.0, "floating": false, "fullscreen": "none", "pinned": false, "group": null, "focus": 0,
+            });
+            let connector = ["DP-4", "DP-3"][i as usize];
+            json!({
+                "slot": i, "connector": connector, "group": "main", "static": false,
+                "workspace": i * 100 + desktop, "active": desktop == 1,
+                "output": { "w": 2560, "h": 1440, "scale": 1.0, "reserved": { "top": 44.0, "right": 0.0, "bottom": 0.0, "left": 0.0 } },
+                "windows": vec![window; n],
+            })
+        };
         json!({ "api": 1, "seq": 7, "desktops": [
-            { "index": 1, "name": "Main", "slots": [slot(0), slot(0)] },
-            { "index": 2, "name": "Web", "slots": [slot(1), slot(0)] },
-            { "index": 3, "name": "Code", "slots": [slot(1), slot(1)] },
+            { "index": 1, "name": "Main", "slots": [slot(1, 0, 0), slot(1, 1, 0)] },
+            { "index": 2, "name": "Web", "slots": [slot(2, 0, 1), slot(2, 1, 0)] },
+            { "index": 3, "name": "Code", "slots": [slot(3, 0, 1), slot(3, 1, 1)] },
         ] })
     }
 }
@@ -231,6 +243,9 @@ async fn commands_become_vdctl_requests() {
         (SWITCH, r#"{"desktop":2,"output":"DP-3"}"#, r#"j/vdctl {"desktop":2,"op":"switch","output":"DP-3"}"#, "switched to desktop 2 (the group of DP-3)"),
         (RENAME, r#"{"desktop":2,"name":"Mail"}"#, r#"j/vdctl {"desktop":2,"name":"Mail","op":"rename"}"#, "desktop 2 is Mail"),
         (WINDOW_MOVE, r#"{"desktop":4,"follow":true}"#, r#"j/vdctl {"desktop":4,"follow":true,"op":"move"}"#, "the focused window is on desktop 4"),
+        (WINDOW_MOVE, r#"{"desktop":2,"window":"0x5a","slot":1}"#, r#"j/vdctl {"desktop":2,"follow":false,"op":"move","slot":1,"window":"0x5a"}"#, "window 0x5a is on desktop 2, slot 1"),
+        (WINDOW_MOVE, r#"{"desktop":3,"window":"0x5a","output":"DP-3","x":100,"y":80.5}"#, r#"j/vdctl {"desktop":3,"follow":false,"op":"move","output":"DP-3","window":"0x5a","x":100.0,"y":80.5}"#, "window 0x5a is on desktop 3, on DP-3"),
+        (WINDOW_FOCUS, r#"{"window":"0x5a"}"#, r#"j/vdctl {"op":"focus","window":"0x5a"}"#, "window 0x5a has the focus"),
         (PROFILE_SET, r#"{"profile":"auto"}"#, r#"j/vdctl {"name":"auto","op":"profile"}"#, "the profile is chosen automatically"),
         (CREATE, "{}", r#"j/vdctl {"op":"create"}"#, "a desktop was added"),
         (CREATE, r#"{"name":"Notes"}"#, r#"j/vdctl {"name":"Notes","op":"create"}"#, "a desktop was added"),
@@ -302,6 +317,16 @@ async fn refusals_and_bad_payloads_fail_the_command() {
         handle(&core, &command(SWITCH, payload), &d).await.unwrap();
         assert!(core.take()[0].starts_with("ack Failed: invalid: "), "{payload}");
     }
+    for (cmd, payload) in [
+        (WINDOW_MOVE, r#"{"desktop":2,"slot":0,"output":"DP-3"}"#),
+        (WINDOW_MOVE, r#"{"desktop":2,"x":10}"#),
+        (WINDOW_MOVE, r#"{"desktop":0}"#),
+        (WINDOW_FOCUS, r#"{"window":" "}"#),
+        (WINDOW_FOCUS, "{}"),
+    ] {
+        handle(&core, &command(cmd, payload), &d).await.unwrap();
+        assert!(core.take()[0].starts_with("ack Failed: invalid: "), "{payload}");
+    }
     assert_eq!(fake.asked.lock().unwrap().len(), asked, "nothing invalid reaches Hyprland");
 
     *fake.loaded.lock().unwrap() = false;
@@ -322,4 +347,53 @@ async fn a_notice_is_shown_and_reported() {
     let said = core.take();
     assert!(said[0].starts_with("report desktops.notice 40: DP-3 is not where profile home puts it"));
     assert!(said[0].contains(r#""code":"output_moved""#));
+}
+
+#[tokio::test]
+async fn the_windows_have_their_desktops_slots_and_geometry() {
+    let (fake, core) = (Fake::new(), Core::default());
+    let d = Desktops::new();
+    d.attach(Some(fake.clone()));
+    d.refresh(&core).await.0.unwrap();
+    handle(&core, &question(WINDOWS), &d).await.unwrap();
+    let w = json_of(&core.take()[0], 1);
+    assert_eq!((w["schema"].as_u64(), w["sequence"].as_u64(), w["available"].as_bool()), (Some(1), Some(1), Some(true)));
+    let shown: Vec<bool> = w["desktops"].as_array().unwrap().iter().map(|d| d["active"].as_bool().unwrap()).collect();
+    assert_eq!(shown, vec![true, false, false], "the desktop group main shows");
+    let s = &w["desktops"][2]["slots"][1];
+    assert_eq!((s["slot"].as_u64(), s["connector"].as_str(), s["output"].as_str()), (Some(1), Some("DP-3"), Some("home_2")));
+    assert_eq!(s["workspace"], 103);
+    assert_eq!(s["geometry"], json!({ "x": 2560, "y": 0, "w": 2560, "h": 1440, "scale": 1.0 }), "place from vdstatus, size from vdwindows");
+    assert_eq!(s["reserved"]["top"], 44.0);
+    assert_eq!(s["windows"][0]["address"], "0x31");
+    assert_eq!(s["windows"][0]["w"], 1268.0);
+    assert!(s["windows"][0].get("group").is_none(), "only what a miniature needs");
+}
+
+#[tokio::test]
+async fn the_windows_stream_flows_on_its_own() {
+    let (fake, core) = (Fake::new(), Core::default());
+    let d = Desktops::new();
+    d.attach(Some(fake.clone()));
+    d.refresh(&core).await.0.unwrap();
+    d.activated(&core, WINDOWS).await.unwrap();
+    let said = core.take();
+    assert!(said[0].starts_with("emit desktops.windows "), "{said:?}");
+
+    *fake.active.lock().unwrap() = 3;
+    d.refresh(&core).await.0.unwrap();
+    let said = core.take();
+    assert_eq!(said.len(), 1, "the status does not flow: {said:?}");
+    let w = json_of(&said[0], 2);
+    assert_eq!(w["sequence"], 2);
+    assert_eq!(w["desktops"][2]["active"], true);
+
+    d.stopped(WINDOWS);
+    *fake.loaded.lock().unwrap() = false;
+    d.refresh(&core).await.0.unwrap();
+    assert!(core.take().is_empty());
+    handle(&core, &question(WINDOWS), &d).await.unwrap();
+    let w = json_of(&core.take()[0], 1);
+    assert_eq!((w["available"].as_bool(), w["reason"].as_str()), (Some(false), Some("hyprland-vdm is not loaded in Hyprland")));
+    assert_eq!(w["desktops"], json!([]));
 }
