@@ -21,6 +21,7 @@ Then, from another terminal, with the `YOKE_INSTANCE` the script prints:
 yoke unit ask desktops desktops.status
 echo '{"desktop":3}'              | yoke unit command desktops desktops.switch --input -
 echo '{"desktop":"next"}'         | yoke unit command desktops desktops.switch --input -
+echo '{"desktop":"last"}'         | yoke unit command desktops desktops.switch --input -
 echo '{"desktop":2,"name":"Web"}' | yoke unit command desktops desktops.rename --input -
 echo '{"desktop":4}'              | yoke unit command desktops desktops.window.move --input -
 echo '{"profile":"auto"}'         | yoke unit command desktops desktops.profile.set --input -

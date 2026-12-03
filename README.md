@@ -4,8 +4,8 @@ A Yoke Plugin for the virtual desktops of [hyprland-vdm](https://github.com/DavB
 
 | | |
 | --- | --- |
-| questions | `desktops.status`: the desktops with their names and how many windows each holds, the groups with their active desktop, the slots, the monitor profile and the profiles that can be forced, the bounds of the number of desktops (`min`, `max`) and whether spare desktops manage it (`dynamic`), with its sequence; `desktops.windows`: every desktop, whether it shows, and the slots it spans, each with its connector, output declaration, workspace, the output's place and size in the layout (`geometry`: `x`, `y`, `w`, `h`, `scale`, logical pixels) and `reserved` area, and the windows on it (`address`, `class`, `title`, `x`, `y`, `w`, `h` relative to the output, `floating`, `fullscreen`, `pinned`, `focus`), with a sequence of its own |
-| commands | `desktops.switch` `{"desktop": 3 \| "next" \| "prev", "group"?: "…", "output"?: "…"}`, `desktops.rename` `{"desktop", "name"}`, `desktops.window.move` `{"desktop", "window"?, "slot"? \| "output"?, "x"?, "y"?, "follow"?}`, `desktops.window.focus` `{"window"}`, `desktops.profile.set` `{"profile": "<name>" \| "auto"}`, `desktops.create` `{"name"?}`, `desktops.destroy` `{"desktop"?: 3 \| "current"}` |
+| questions | `desktops.status`: the desktops with their names and how many windows each holds, the groups with their active desktop and the one shown before (`previous`), the slots, the monitor profile and the profiles that can be forced, the laptop's lid (`lid`: `output`, `closed`, `source`, or `null`), the bounds of the number of desktops (`min`, `max`) and whether spare desktops manage it (`dynamic`), with its sequence; `desktops.windows`: every desktop, whether it shows, and the slots it spans, each with its connector, output declaration, workspace, the output's place and size in the layout (`geometry`: `x`, `y`, `w`, `h`, `scale`, logical pixels) and `reserved` area, and the windows on it (`address`, `class`, `title`, `x`, `y`, `w`, `h` relative to the output, `floating`, `fullscreen`, `pinned`, `focus`, and `home`, the display the window goes back to when it returns, or `null`), with a sequence of its own |
+| commands | `desktops.switch` `{"desktop": 3 \| "next" \| "prev" \| "last", "group"?: "…", "output"?: "…"}`, `desktops.rename` `{"desktop", "name"}`, `desktops.window.move` `{"desktop", "window"?, "slot"? \| "output"?, "x"?, "y"?, "follow"?}`, `desktops.window.focus` `{"window"}`, `desktops.profile.set` `{"profile": "<name>" \| "auto"}`, `desktops.create` `{"name"?}`, `desktops.destroy` `{"desktop"?: 3 \| "current"}` |
 | streams | `desktops.status` and `desktops.windows`: every change, none lost |
 | occurrences | `desktops.notice`: a notice of hyprland-vdm (10 info, 40 warn, 60 error), its level, code and message in its detail |
 
@@ -19,6 +19,8 @@ Every payload is JSON and states `schema`; a question takes `{}`.
 
 **Windows** are moved by address: `desktops.window.move` puts one on a desktop, on the slot given (or the slot of an output), otherwise on the slot it is on; a floating window moved with `x` and `y` is placed there, relative to the destination output. `desktops.window.focus` focuses a window, switching its group to its desktop. The windows record carries no pictures: a shell that shows miniatures captures the windows itself, matching them by address. hyprland-vdm says when windows open, close, move between workspaces or change floating or fullscreen state; a move or resize with the pointer, or a new title, shows at the next change.
 
+**Docking** (hyprland-vdm 0.6): `desktops.switch` with `"last"` goes back to the desktop the group showed before. When a display goes away, hyprland-vdm moves its windows elsewhere and brings them back when it returns: `home` names that display (its output declaration, or make, model and serial, or connector), so an overview can mark the windows that are waiting for it. `lid` says whether the laptop's lid keeps its panel out of the layout; it is `null` where no output is declared with `lid = true`.
+
 **Creating and destroying desktops** works where the number of desktops is variable (`min` below `max`) and not managed by spare desktops (`dynamic` is `null`); otherwise hyprland-vdm refuses it as `not_applicable`. `desktops.create` adds a desktop at the end, and its acknowledgement names it ("desktop 6 was added"). `desktops.destroy` removes one, the current desktop by default: its windows go to the previous desktop and the following ones are renumbered, which the status stream shows.
 
 **Notices** reach the Plugin when hyprland-vdm sends them as events (`vdm.defaults{ notify_via = "events" }`). Each becomes a desktop notification on the session's bus, shown by whichever server holds `org.freedesktop.Notifications` with every other notification, and the occurrence `desktops.notice`.
@@ -29,7 +31,7 @@ A Yoke unit is launched with no environment beyond its own, so `HYPRLAND_INSTANC
 
 ## Requirements
 
-- Hyprland 0.57 with hyprland-vdm 0.4.0 or newer (interface 1). With 0.5.0 come `profiles` in `vdprofile` (empty before), the bounds `min`, `max` and `dynamic` (before, both bounds are `count` and `dynamic` is `null`), and `desktops.create` and `desktops.destroy`, which fail as `invalid` before.
+- Hyprland 0.57 with hyprland-vdm 0.4.0 or newer (interface 1). With 0.5.0 come `profiles` in `vdprofile` (empty before), the bounds `min`, `max` and `dynamic` (before, both bounds are `count` and `dynamic` is `null`), and `desktops.create` and `desktops.destroy`, which fail as `invalid` before. With 0.6.0 come `previous`, `lid` and `home` (`null` before) and `"last"` in `desktops.switch` (failed as `invalid` before).
 - Yoke 0.17 or newer.
 
 ## Use

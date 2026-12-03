@@ -34,12 +34,13 @@ impl Fake {
             "api": 1, "seq": 7, "count": 5, "stride": 100, "max_slots": 4,
             "profile": { "name": "home", "kind": "exact", "forced": false },
             "desktops": names.iter().enumerate().map(|(i, n)| json!({ "index": i + 1, "name": n })).collect::<Vec<_>>(),
-            "groups": [{ "name": "main", "active": *self.active.lock().unwrap(), "slots": [0, 1] }],
+            "groups": [{ "name": "main", "active": *self.active.lock().unwrap(), "previous": 4, "slots": [0, 1] }],
             "slots": [
                 { "slot": 0, "connector": "DP-4", "output": "home_1", "group": "main", "static": false, "binding": "slot", "lane": 0, "workspace": 1, "geometry": { "x": 0, "y": 0, "w": 2560, "h": 1440, "scale": 1.0, "transform": 0 } },
                 { "slot": 1, "connector": "DP-3", "output": "home_2", "group": "main", "static": false, "binding": "slot", "lane": 1, "workspace": 101, "geometry": { "x": 2560, "y": 0, "w": 2560, "h": 1440, "scale": 1.0, "transform": 0 } },
             ],
             "reserved": [],
+            "lid": { "output": "embedded", "closed": true, "source": "device" },
         })
     }
 
@@ -48,6 +49,7 @@ impl Fake {
             let window = json!({
                 "address": format!("0x{desktop}{i}"), "class": "kitty", "title": "shell", "x": 8.0, "y": 52.0,
                 "w": 1268.0, "h": 1380.0, "floating": false, "fullscreen": "none", "pinned": false, "group": null, "focus": 0,
+                "home": if desktop == 3 && i == 0 { json!("embedded") } else { Value::Null },
             });
             let connector = ["DP-4", "DP-3"][i as usize];
             json!({
@@ -182,6 +184,8 @@ async fn the_status_has_the_desktops_their_windows_and_the_profiles() {
     assert!(s["slots"][1].get("geometry").is_none(), "only what a bar needs");
     assert_eq!(s["profile"]["name"], "home");
     assert_eq!(s["profiles"][1], json!({ "name": "work", "applicable": false }));
+    assert_eq!(s["groups"][0]["previous"], 4);
+    assert_eq!(s["lid"], json!({ "output": "embedded", "closed": true, "source": "device" }));
 }
 
 #[tokio::test]
@@ -240,6 +244,7 @@ async fn commands_become_vdctl_requests() {
     for (cmd, payload, request, line) in [
         (SWITCH, r#"{"desktop":3}"#, r#"j/vdctl {"desktop":3,"op":"switch"}"#, "switched to desktop 3"),
         (SWITCH, r#"{"desktop":"next","group":"side"}"#, r#"j/vdctl {"desktop":"next","group":"side","op":"switch"}"#, "switched to the next desktop (group side)"),
+        (SWITCH, r#"{"desktop":"last"}"#, r#"j/vdctl {"desktop":"last","op":"switch"}"#, "switched to the previous desktop"),
         (SWITCH, r#"{"desktop":2,"output":"DP-3"}"#, r#"j/vdctl {"desktop":2,"op":"switch","output":"DP-3"}"#, "switched to desktop 2 (the group of DP-3)"),
         (RENAME, r#"{"desktop":2,"name":"Mail"}"#, r#"j/vdctl {"desktop":2,"name":"Mail","op":"rename"}"#, "desktop 2 is Mail"),
         (WINDOW_MOVE, r#"{"desktop":4,"follow":true}"#, r#"j/vdctl {"desktop":4,"follow":true,"op":"move"}"#, "the focused window is on desktop 4"),
@@ -313,7 +318,7 @@ async fn refusals_and_bad_payloads_fail_the_command() {
     assert_eq!(core.take(), vec!["ack Done: switched to desktop 1, once the outputs settle"]);
 
     let asked = fake.asked.lock().unwrap().len();
-    for payload in [r#"{"desktop":0}"#, r#"{"desktop":"last"}"#, r#"{"desktop":1,"group":"a","output":"b"}"#, r#"{"desktop":1,"colour":2}"#, "not json"] {
+    for payload in [r#"{"desktop":0}"#, r#"{"desktop":"first"}"#, r#"{"desktop":1,"group":"a","output":"b"}"#, r#"{"desktop":1,"colour":2}"#, "not json"] {
         handle(&core, &command(SWITCH, payload), &d).await.unwrap();
         assert!(core.take()[0].starts_with("ack Failed: invalid: "), "{payload}");
     }
@@ -368,6 +373,8 @@ async fn the_windows_have_their_desktops_slots_and_geometry() {
     assert_eq!(s["windows"][0]["address"], "0x31");
     assert_eq!(s["windows"][0]["w"], 1268.0);
     assert!(s["windows"][0].get("group").is_none(), "only what a miniature needs");
+    assert_eq!(s["windows"][0]["home"], Value::Null);
+    assert_eq!(w["desktops"][2]["slots"][0]["windows"][0]["home"], "embedded");
 }
 
 #[tokio::test]
