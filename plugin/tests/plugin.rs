@@ -16,6 +16,7 @@ struct Fake {
     active: Mutex<u32>,
     asked: Mutex<Vec<String>>,
     answer: Mutex<String>,
+    editing: Mutex<bool>,
 }
 
 impl Fake {
@@ -25,6 +26,7 @@ impl Fake {
             active: Mutex::new(1),
             asked: Mutex::new(Vec::new()),
             answer: Mutex::new(r#"{"ok":true,"seq":9}"#.into()),
+            editing: Mutex::new(false),
         })
     }
 
@@ -78,7 +80,16 @@ impl Hyprland for Fake {
         Ok(match command {
             "j/vdstatus" => self.status().to_string(),
             "j/vdwindows" => Fake::windows().to_string(),
-            "j/vdprofile" => json!({ "profiles": [{ "name": "home", "applicable": true }, { "name": "work", "applicable": false }] }).to_string(),
+            "j/vdprofile" => json!({
+                "profiles": [{ "name": "home", "applicable": true }, { "name": "work", "applicable": false }],
+                "editing": *self.editing.lock().unwrap(),
+            })
+            .to_string(),
+            "j/vdprofile capture home" => json!({
+                "lines": ["-- replaces profile \"home\"", "vdm.profile(\"home\", { outputs = {", "    { output = \"home_2\", position = \"0x0\" },", "    { output = \"home_1\", position = \"2560x0\" },", "} })"],
+                "warnings": [],
+            })
+            .to_string(),
             _ => self.answer.lock().unwrap().clone(),
         })
     }
@@ -142,6 +153,12 @@ fn question(r#type: &str) -> Event {
     })
 }
 
+fn asked(r#type: &str, payload: &str) -> Event {
+    let Event::Question(mut q) = question(r#type) else { unreachable!() };
+    q.payload = payload.as_bytes().to_vec();
+    Event::Question(q)
+}
+
 fn command(r#type: &str, payload: &str) -> Event {
     Event::Command(Command { id: "c-1".into(), r#type: r#type.into(), payload: payload.as_bytes().to_vec() })
 }
@@ -188,6 +205,55 @@ async fn the_status_has_the_desktops_their_windows_and_the_profiles() {
     assert_eq!(s["groups"][0]["previous"], 4);
     assert_eq!(s["lid"], json!({ "output": "embedded", "closed": true, "source": "device" }));
     assert_eq!(s["session"], json!({ "file": "/home/u/.local/state/hyprland-vdm/session.json", "pending": 2 }), "not when it was written");
+    assert_eq!(s["editing"], false);
+}
+
+#[tokio::test]
+async fn editing_the_layout_shows_in_the_status() {
+    let (fake, core) = (Fake::new(), Core::default());
+    let d = Desktops::new();
+    d.attach(Some(fake.clone()));
+    d.refresh(&core).await.0.unwrap();
+    d.activated(&core, STATUS).await.unwrap();
+    core.take();
+    *fake.editing.lock().unwrap() = true;
+    d.refresh(&core).await.0.unwrap();
+    let said = core.take();
+    assert_eq!(said.len(), 1, "{said:?}");
+    let s = json_of(&said[0], 2);
+    assert_eq!((s["sequence"].as_u64(), s["editing"].as_bool()), (Some(2), Some(true)));
+    assert_eq!(body(&fake.status(), &json!({}), &Value::Null)["editing"], false, "before hyprland-vdm 0.8");
+}
+
+#[tokio::test]
+async fn capture_answers_the_text_to_paste() {
+    let (fake, core) = (Fake::new(), Core::default());
+    let d = Desktops::new();
+    d.attach(Some(fake.clone()));
+    handle(&core, &asked(CAPTURE, r#"{"name":"home"}"#), &d).await.unwrap();
+    assert_eq!(fake.asked.lock().unwrap().pop().unwrap(), "j/vdprofile capture home");
+    let a = json_of(&core.take()[0], 1);
+    assert_eq!(a["schema"], 1);
+    assert_eq!(a["name"], "home");
+    assert_eq!(a["lines"].as_array().unwrap().len(), 5);
+    assert_eq!(a["warnings"], json!([]));
+    assert!(a["text"].as_str().unwrap().starts_with("-- replaces profile \"home\"\nvdm.profile(\"home\""));
+    assert!(a["text"].as_str().unwrap().ends_with("} })\n"));
+
+    *fake.answer.lock().unwrap() = r#"{"error":"unknown argument 'capture' (identify?)","code":"bad_argument"}"#.into();
+    handle(&core, &asked(CAPTURE, r#"{"name":"desk"}"#), &d).await.unwrap();
+    assert_eq!(core.take(), vec!["fail invalid: unknown argument 'capture' (identify?)"], "hyprland-vdm before 0.8");
+
+    let n = fake.asked.lock().unwrap().len();
+    for payload in ["{}", r#"{"name":" "}"#, r#"{"name":"a\nb"}"#, r#"{"name":"a","as":"b"}"#] {
+        handle(&core, &asked(CAPTURE, payload), &d).await.unwrap();
+        assert!(core.take()[0].starts_with("fail invalid: "), "{payload}");
+    }
+    assert_eq!(fake.asked.lock().unwrap().len(), n, "nothing invalid reaches Hyprland");
+
+    d.attach(None);
+    handle(&core, &asked(CAPTURE, r#"{"name":"home"}"#), &d).await.unwrap();
+    assert_eq!(core.take(), vec!["fail unavailable: Hyprland is not running"]);
 }
 
 #[tokio::test]
@@ -261,6 +327,8 @@ async fn commands_become_vdctl_requests() {
         (DESTROY, r#"{"desktop":4}"#, r#"j/vdctl {"desktop":4,"op":"destroy"}"#, "desktop 4 was removed"),
         (SESSION, r#"{"action":"save"}"#, r#"j/vdctl {"action":"save","op":"session"}"#, "the session was written"),
         (SESSION, r#"{"action":"forget"}"#, r#"j/vdctl {"action":"forget","op":"session"}"#, "the places waiting for a window were forgotten"),
+        (LAYOUT, r#"{"action":"edit"}"#, r#"j/vdctl {"action":"edit","op":"layout"}"#, "the displays are arranged by hand"),
+        (LAYOUT, r#"{"action":"cancel"}"#, r#"j/vdctl {"action":"cancel","op":"layout"}"#, "the displays are back to the profile"),
     ] {
         handle(&core, &command(cmd, payload), &d).await.unwrap();
         assert_eq!(fake.asked.lock().unwrap().pop().unwrap(), request);
@@ -282,7 +350,7 @@ async fn create_says_which_desktop_it_added() {
     assert_eq!(core.take(), vec!["ack Failed: not_applicable: the number of desktops is managed by dynamic"]);
 
     let asked = fake.asked.lock().unwrap().len();
-    for (cmd, payload) in [(CREATE, r#"{"name":" "}"#), (CREATE, r#"{"name":3}"#), (DESTROY, r#"{"desktop":0}"#), (DESTROY, r#"{"desktop":"last"}"#), (DESTROY, r#"{"desktop":2,"follow":true}"#), (SESSION, r#"{"action":"drop"}"#), (SESSION, "{}")] {
+    for (cmd, payload) in [(CREATE, r#"{"name":" "}"#), (CREATE, r#"{"name":3}"#), (DESTROY, r#"{"desktop":0}"#), (DESTROY, r#"{"desktop":"last"}"#), (DESTROY, r#"{"desktop":2,"follow":true}"#), (SESSION, r#"{"action":"drop"}"#), (SESSION, "{}"), (LAYOUT, r#"{"action":"capture"}"#), (LAYOUT, "{}")] {
         handle(&core, &command(cmd, payload), &d).await.unwrap();
         assert!(core.take()[0].starts_with("ack Failed: invalid: "), "{cmd} {payload}");
     }

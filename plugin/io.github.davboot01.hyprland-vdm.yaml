@@ -13,9 +13,11 @@ commands:
   - id: desktops.create
   - id: desktops.destroy
   - id: desktops.session
+  - id: desktops.layout
 queries:
   - id: desktops.status
   - id: desktops.windows
+  - id: desktops.capture
 occurrences:
   - id: desktops.notice
 capabilities:
@@ -25,6 +27,9 @@ capabilities:
   - name: query.desktops.windows.answer
     governs:
       query: desktops.windows
+  - name: query.desktops.capture.answer
+    governs:
+      query: desktops.capture
   - name: command.desktops.switch.accept
     governs:
       command: desktops.switch
@@ -49,6 +54,9 @@ capabilities:
   - name: command.desktops.session.accept
     governs:
       command: desktops.session
+  - name: command.desktops.layout.accept
+    governs:
+      command: desktops.layout
   - name: stream.desktops.status.publish
     governs:
       stream: desktops.status
