@@ -28,6 +28,9 @@ echo '{"profile":"auto"}'         | yoke unit command desktops desktops.profile.
 echo '{"name":"Notes"}'          | yoke unit command desktops desktops.create --input -
 echo '{"desktop":"current"}'      | yoke unit command desktops desktops.destroy --input -
 echo '{"action":"forget"}'      | yoke unit command desktops desktops.session --input -
+echo '{"action":"edit"}'        | yoke unit command desktops desktops.layout --input -
+echo '{"name":"home"}'          | yoke unit ask desktops desktops.capture --input - | jq -r .text
+echo '{"action":"cancel"}'      | yoke unit command desktops desktops.layout --input -
 ```
 
 Unloading hyprland-vdm (`hyprctl plugin unload …`) or closing Hyprland turns the status unavailable, with its reason; loading it again, or a new Hyprland, brings it back.

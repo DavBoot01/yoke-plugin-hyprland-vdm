@@ -3,18 +3,22 @@
 //! - **`desktops.status` is a question and a stream of the same record**, with a sequence: the desktops
 //!   with their names and how many windows each holds, the groups with their active desktop and the one
 //!   shown before, the slots, the monitor profile, the profiles that can be forced, the laptop's lid and the
-//!   session (how many reopened windows still wait for their place). A client that subscribes and then asks holds
+//!   session (how many reopened windows still wait for their place), and whether the displays are being
+//!   arranged by hand. A client that subscribes and then asks holds
 //!   the present state, and drops what the stream brings at or below the sequence it was answered with.
 //!   The record is read again whenever hyprland-vdm says something changed, and counted only when it did.
 //! - **`desktops.windows` is a question and a stream too**, with a sequence of its own: every desktop with
 //!   the slots it spans, each slot with its output's place and size and the windows on its workspace, at
 //!   their geometry and the display each goes back to. What an overview needs to draw the desktops as miniatures; the pictures of the windows
 //!   are not in it (a shell captures them itself, by the windows' addresses).
+//! - **`desktops.capture` is a question that takes a profile's name**: hyprland-vdm's text for the displays
+//!   as they are, to paste into the configuration, with its warnings. It is read when asked, never kept.
 //! - **Where Hyprland or hyprland-vdm is not there, the record says so** (`available: false` and a
 //!   `reason`), rather than the question failing: a bar shows nothing and waits.
 //! - **The commands are hyprland-vdm's own** (`vdctl` in its JSON form): switching, renaming, moving a
 //!   window (to a desktop, a slot, a position), focusing a window, forcing a profile, creating and
-//!   destroying a desktop, writing the session or forgetting its places. hyprland-vdm's error codes come
+//!   destroying a desktop, writing the session or forgetting its places, arranging the displays by hand
+//!   and ending it. hyprland-vdm's error codes come
 //!   back as the command's failure.
 //! - **A notice of hyprland-vdm** (`notify_via = "events"`) becomes a desktop notification and the
 //!   occurrence `desktops.notice`, its facts as JSON in its detail.
@@ -40,7 +44,8 @@ pub const API: u64 = 1;
 
 pub const STATUS: &str = "desktops.status";
 pub const WINDOWS: &str = "desktops.windows";
-pub const QUERIES: [&str; 2] = [STATUS, WINDOWS];
+pub const CAPTURE: &str = "desktops.capture";
+pub const QUERIES: [&str; 3] = [STATUS, WINDOWS, CAPTURE];
 
 pub const SWITCH: &str = "desktops.switch";
 pub const RENAME: &str = "desktops.rename";
@@ -50,7 +55,8 @@ pub const PROFILE_SET: &str = "desktops.profile.set";
 pub const CREATE: &str = "desktops.create";
 pub const DESTROY: &str = "desktops.destroy";
 pub const SESSION: &str = "desktops.session";
-pub const COMMANDS: [&str; 8] = [SWITCH, RENAME, WINDOW_MOVE, WINDOW_FOCUS, PROFILE_SET, CREATE, DESTROY, SESSION];
+pub const LAYOUT: &str = "desktops.layout";
+pub const COMMANDS: [&str; 9] = [SWITCH, RENAME, WINDOW_MOVE, WINDOW_FOCUS, PROFILE_SET, CREATE, DESTROY, SESSION, LAYOUT];
 
 pub const STREAMS: [&str; 2] = [STATUS, WINDOWS];
 
@@ -208,6 +214,21 @@ pub struct SessionInput {
     pub action: String,
 }
 
+/// `desktops.layout`: `"edit"` suspends hyprland-vdm's handling of the displays while they are arranged
+/// by hand, `"cancel"` ends it and puts them back to the profile (hyprland-vdm 0.8).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayoutInput {
+    pub action: String,
+}
+
+/// `desktops.capture`: the name of the profile to print for the displays as they are (hyprland-vdm 0.8).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureInput {
+    pub name: String,
+}
+
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
@@ -218,7 +239,7 @@ pub fn unavailable(reason: &str) -> Value {
         "available": false, "reason": reason, "api": null, "count": 0, "min": 0, "max": 0, "dynamic": null,
         "active": null,
         "desktops": [], "groups": [], "slots": [], "profile": null, "profiles": [], "lid": null,
-        "session": null,
+        "session": null, "editing": false,
     })
 }
 
@@ -228,7 +249,8 @@ pub fn unavailable(reason: &str) -> Value {
 /// 0.5; before, the number of desktops is fixed and both bounds are `count`. A group's `previous` and the
 /// `lid` come with 0.6; before, they are `null`. The `session` (`file` and the places still `pending`)
 /// comes with 0.7; it is `null` before, and where sessions are off. When it was written is left out: it
-/// changes every second something changes, and would count a change of its own each time.
+/// changes every second something changes, and would count a change of its own each time. `editing`
+/// (the displays arranged by hand, from `vdprofile`) comes with 0.8; it is `false` before.
 pub fn body(status: &Value, windows: &Value, profile: &Value) -> Value {
     let empty = Vec::new();
     let list = |v: &Value| v.as_array().unwrap_or(&empty).clone();
@@ -274,6 +296,7 @@ pub fn body(status: &Value, windows: &Value, profile: &Value) -> Value {
         } else {
             Value::Null
         },
+        "editing": profile["editing"] == true,
     })
 }
 
@@ -457,8 +480,36 @@ pub fn request(command: &str, payload: &[u8]) -> Result<(Value, String), Error> 
             };
             Ok((json!({ "op": "session", "action": i.action }), line.into()))
         }
+        LAYOUT => {
+            let i: LayoutInput = input(command, payload)?;
+            let line = match i.action.as_str() {
+                "edit" => "the displays are arranged by hand",
+                "cancel" => "the displays are back to the profile",
+                _ => return Err(Error::Invalid("action is \"edit\" or \"cancel\"".into())),
+            };
+            Ok((json!({ "op": "layout", "action": i.action }), line.into()))
+        }
         other => Err(Error::Invalid(format!("{other} is not a command of {PLUGIN}"))),
     }
+}
+
+/// The answer to `desktops.capture` from hyprland-vdm's to `vdprofile capture`: its lines, its warnings
+/// and the whole text, ready to paste.
+pub fn captured(name: &str, answer: &str) -> Result<Value, Error> {
+    let Ok(v) = serde_json::from_str::<Value>(answer) else {
+        return Err(Error::Unavailable(format!("hyprland-vdm is not loaded in Hyprland ({})", answer.trim())));
+    };
+    if let (Some(code), message) = (v["code"].as_str(), v["error"].as_str()) {
+        return Err(Error::Refused { code: code.into(), message: message.unwrap_or("").into() });
+    }
+    let strings = |k: &str| -> Option<Vec<String>> {
+        v[k].as_array()?.iter().map(|l| l.as_str().map(str::to_string)).collect()
+    };
+    let (Some(lines), Some(warnings)) = (strings("lines"), strings("warnings")) else {
+        return Err(Error::Unavailable(format!("hyprland-vdm answered what this Plugin does not read: {}", answer.trim())));
+    };
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    Ok(json!({ "schema": SCHEMA, "name": name, "lines": lines, "warnings": warnings, "text": text }))
 }
 
 /// The desktop a `create` added, where hyprland-vdm says which (not when the command was queued).
@@ -634,7 +685,17 @@ impl Desktops {
         }
     }
 
-    pub fn answer(&self, query: &str, payload: &[u8]) -> Result<Vec<u8>, Error> {
+    pub async fn answer(&self, query: &str, payload: &[u8]) -> Result<Vec<u8>, Error> {
+        if query == CAPTURE {
+            let i: CaptureInput = input(query, payload)?;
+            let name = i.name.trim();
+            if name.is_empty() || name.contains('\n') {
+                return Err(Error::Invalid("the name is empty or spans lines".into()));
+            }
+            let h = self.hyprland()?;
+            let answer = h.request(&format!("j/vdprofile capture {name}")).await.map_err(|e| Error::Unavailable(e.to_string()))?;
+            return Ok(captured(name, &answer)?.to_string().into_bytes());
+        }
         let _: NoInput = input(query, payload)?;
         match self.record(query) {
             Some(record) => Ok(record.status.lock().unwrap().record().to_string().into_bytes()),
@@ -668,7 +729,7 @@ impl Desktops {
 
 pub async fn handle(u: &impl Acts, event: &Event, d: &Desktops) -> Result<(), yoke_sdk::base::Error> {
     match event {
-        Event::Question(q) if QUERIES.contains(&q.r#type.as_str()) => match d.answer(&q.r#type, &q.payload) {
+        Event::Question(q) if QUERIES.contains(&q.r#type.as_str()) => match d.answer(&q.r#type, &q.payload).await {
             Ok(answer) => u.answer(q, answer).await,
             Err(e) => u.fail(q, code(&e), &message(&e)).await,
         },
