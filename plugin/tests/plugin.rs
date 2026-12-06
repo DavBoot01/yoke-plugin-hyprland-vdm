@@ -35,11 +35,14 @@ impl Fake {
         json!({
             "api": 1, "seq": 7, "count": 5, "stride": 100, "max_slots": 4,
             "profile": { "name": "home", "kind": "exact", "forced": false },
-            "desktops": names.iter().enumerate().map(|(i, n)| json!({ "index": i + 1, "name": n })).collect::<Vec<_>>(),
+            "desktops": names.iter().enumerate().map(|(i, n)| match i + 1 {
+                3 => json!({ "index": 3, "name": n, "properties": { "layout": "master", "gaps_out": [0, 8, 0, 8], "wallpaper": "/home/u/code.jpg" }, "runtime": ["layout"] }),
+                index => json!({ "index": index, "name": n, "properties": { "wallpaper": "/home/u/default.jpg" }, "runtime": [] }),
+            }).collect::<Vec<_>>(),
             "groups": [{ "name": "main", "active": *self.active.lock().unwrap(), "previous": 4, "slots": [0, 1] }],
             "slots": [
-                { "slot": 0, "connector": "DP-4", "output": "home_1", "group": "main", "static": false, "binding": "slot", "lane": 0, "workspace": 1, "geometry": { "x": 0, "y": 0, "w": 2560, "h": 1440, "scale": 1.0, "transform": 0 } },
-                { "slot": 1, "connector": "DP-3", "output": "home_2", "group": "main", "static": false, "binding": "slot", "lane": 1, "workspace": 101, "geometry": { "x": 2560, "y": 0, "w": 2560, "h": 1440, "scale": 1.0, "transform": 0 } },
+                { "slot": 0, "connector": "DP-4", "output": "home_1", "group": "main", "static": false, "binding": "slot", "lane": 0, "workspace": 1, "geometry": { "x": 0, "y": 0, "w": 2560, "h": 1440, "scale": 1.0, "transform": 0 }, "wallpaper": "/home/u/default.jpg" },
+                { "slot": 1, "connector": "DP-3", "output": "home_2", "group": "main", "static": false, "binding": "slot", "lane": 1, "workspace": 101, "geometry": { "x": 2560, "y": 0, "w": 2560, "h": 1440, "scale": 1.0, "transform": 0 }, "wallpaper": null },
             ],
             "reserved": [],
             "lid": { "output": "embedded", "closed": true, "source": "device" },
@@ -206,6 +209,74 @@ async fn the_status_has_the_desktops_their_windows_and_the_profiles() {
     assert_eq!(s["lid"], json!({ "output": "embedded", "closed": true, "source": "device" }));
     assert_eq!(s["session"], json!({ "file": "/home/u/.local/state/hyprland-vdm/session.json", "pending": 2 }), "not when it was written");
     assert_eq!(s["editing"], false);
+}
+
+#[tokio::test]
+async fn the_status_has_each_desktops_properties_and_each_slots_wallpaper() {
+    let (fake, core) = (Fake::new(), Core::default());
+    let d = Desktops::new();
+    d.attach(Some(fake.clone()));
+    d.refresh(&core).await.0.unwrap();
+    let s = status(&core, &d).await;
+    assert_eq!(s["desktops"][2]["properties"], json!({ "layout": "master", "gaps_out": [0, 8, 0, 8], "wallpaper": "/home/u/code.jpg" }));
+    assert_eq!(s["desktops"][2]["runtime"], json!(["layout"]));
+    assert_eq!(s["desktops"][0]["runtime"], json!([]));
+    assert_eq!((s["slots"][0]["wallpaper"].clone(), s["slots"][1]["wallpaper"].clone()), (json!("/home/u/default.jpg"), Value::Null));
+
+    let mut v08 = fake.status();
+    for desktop in v08["desktops"].as_array_mut().unwrap() {
+        let desktop = desktop.as_object_mut().unwrap();
+        desktop.remove("properties");
+        desktop.remove("runtime");
+    }
+    for slot in v08["slots"].as_array_mut().unwrap() {
+        slot.as_object_mut().unwrap().remove("wallpaper");
+    }
+    let b = body(&v08, &json!({}), &Value::Null);
+    assert_eq!((b["desktops"][2]["properties"].clone(), b["desktops"][2]["runtime"].clone()), (json!({}), json!([])), "before hyprland-vdm 0.9");
+    assert_eq!(b["slots"][0]["wallpaper"], Value::Null, "before hyprland-vdm 0.9");
+}
+
+#[tokio::test]
+async fn properties_become_vdctl_desktop_requests() {
+    let (fake, core) = (Fake::new(), Core::default());
+    let d = Desktops::new();
+    d.attach(Some(fake.clone()));
+    for (cmd, payload, request, line) in [
+        (PROPERTIES_SET, r#"{"desktop":3,"properties":{"layout":"scrolling"}}"#, r#"j/vdctl {"desktop":3,"op":"desktop","set":{"layout":"scrolling"}}"#, "desktop 3 has layout until the next reload"),
+        (PROPERTIES_SET, r#"{"properties":{"gaps_out":"0 8","no_rounding":true}}"#, r#"j/vdctl {"desktop":"current","op":"desktop","set":{"gaps_out":"0 8","no_rounding":true}}"#, "the current desktop has gaps_out, no_rounding until the next reload"),
+        (PROPERTIES_SET, r#"{"desktop":"current","properties":{"layout_opts":{"orientation":"left"}}}"#, r#"j/vdctl {"desktop":"current","op":"desktop","set":{"layout_opts":{"orientation":"left"}}}"#, "the current desktop has layout_opts until the next reload"),
+        (PROPERTIES_RESET, "{}", r#"j/vdctl {"desktop":"current","op":"desktop","reset":[]}"#, "the current desktop is back to its configured properties"),
+        (PROPERTIES_RESET, r#"{"desktop":2,"fields":["layout","wallpaper"]}"#, r#"j/vdctl {"desktop":2,"op":"desktop","reset":["layout","wallpaper"]}"#, "desktop 2 is back to its configured layout, wallpaper"),
+    ] {
+        handle(&core, &command(cmd, payload), &d).await.unwrap();
+        assert_eq!(fake.asked.lock().unwrap().pop().unwrap(), request);
+        assert_eq!(core.take(), vec![format!("ack Done: {line}")]);
+    }
+
+    *fake.answer.lock().unwrap() = r#"{"error":"desktop: unknown field 'colour'","code":"bad_argument"}"#.into();
+    handle(&core, &command(PROPERTIES_SET, r#"{"properties":{"colour":"red"}}"#), &d).await.unwrap();
+    assert_eq!(core.take(), vec!["ack Failed: invalid: desktop: unknown field 'colour'"], "the names and values are hyprland-vdm's to check");
+    *fake.answer.lock().unwrap() = r#"{"error":"unknown operation 'desktop'","code":"bad_argument"}"#.into();
+    handle(&core, &command(PROPERTIES_RESET, "{}"), &d).await.unwrap();
+    assert_eq!(core.take(), vec!["ack Failed: invalid: unknown operation 'desktop'"], "hyprland-vdm before 0.9");
+
+    let asked = fake.asked.lock().unwrap().len();
+    for (cmd, payload) in [
+        (PROPERTIES_SET, "{}"),
+        (PROPERTIES_SET, r#"{"properties":{}}"#),
+        (PROPERTIES_SET, r#"{"properties":"layout=master"}"#),
+        (PROPERTIES_SET, r#"{"desktop":0,"properties":{"layout":"master"}}"#),
+        (PROPERTIES_SET, r#"{"desktop":"next","properties":{"layout":"master"}}"#),
+        (PROPERTIES_SET, r#"{"properties":{"layout":"master"},"follow":true}"#),
+        (PROPERTIES_RESET, r#"{"fields":"layout"}"#),
+        (PROPERTIES_RESET, r#"{"fields":[" "]}"#),
+        (PROPERTIES_RESET, r#"{"desktop":-1}"#),
+    ] {
+        handle(&core, &command(cmd, payload), &d).await.unwrap();
+        assert!(core.take()[0].starts_with("ack Failed: invalid: "), "{cmd} {payload}");
+    }
+    assert_eq!(fake.asked.lock().unwrap().len(), asked, "nothing invalid reaches Hyprland");
 }
 
 #[tokio::test]

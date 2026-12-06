@@ -4,7 +4,8 @@
 //!   with their names and how many windows each holds, the groups with their active desktop and the one
 //!   shown before, the slots, the monitor profile, the profiles that can be forced, the laptop's lid and the
 //!   session (how many reopened windows still wait for their place), and whether the displays are being
-//!   arranged by hand. A client that subscribes and then asks holds
+//!   arranged by hand; each desktop's properties (layout, gaps, decorations, wallpaper) and the wallpaper
+//!   each slot shows. A client that subscribes and then asks holds
 //!   the present state, and drops what the stream brings at or below the sequence it was answered with.
 //!   The record is read again whenever hyprland-vdm says something changed, and counted only when it did.
 //! - **`desktops.windows` is a question and a stream too**, with a sequence of its own: every desktop with
@@ -18,7 +19,8 @@
 //! - **The commands are hyprland-vdm's own** (`vdctl` in its JSON form): switching, renaming, moving a
 //!   window (to a desktop, a slot, a position), focusing a window, forcing a profile, creating and
 //!   destroying a desktop, writing the session or forgetting its places, arranging the displays by hand
-//!   and ending it. hyprland-vdm's error codes come
+//!   and ending it, setting a desktop's properties until the next reload and dropping them. hyprland-vdm's
+//!   error codes come
 //!   back as the command's failure.
 //! - **A notice of hyprland-vdm** (`notify_via = "events"`) becomes a desktop notification and the
 //!   occurrence `desktops.notice`, its facts as JSON in its detail.
@@ -56,7 +58,10 @@ pub const CREATE: &str = "desktops.create";
 pub const DESTROY: &str = "desktops.destroy";
 pub const SESSION: &str = "desktops.session";
 pub const LAYOUT: &str = "desktops.layout";
-pub const COMMANDS: [&str; 9] = [SWITCH, RENAME, WINDOW_MOVE, WINDOW_FOCUS, PROFILE_SET, CREATE, DESTROY, SESSION, LAYOUT];
+pub const PROPERTIES_SET: &str = "desktops.properties.set";
+pub const PROPERTIES_RESET: &str = "desktops.properties.reset";
+pub const COMMANDS: [&str; 11] =
+    [SWITCH, RENAME, WINDOW_MOVE, WINDOW_FOCUS, PROFILE_SET, CREATE, DESTROY, SESSION, LAYOUT, PROPERTIES_SET, PROPERTIES_RESET];
 
 pub const STREAMS: [&str; 2] = [STATUS, WINDOWS];
 
@@ -222,6 +227,37 @@ pub struct LayoutInput {
     pub action: String,
 }
 
+/// `desktops.properties.set`: a desktop by number, or `"current"` (also what its absence means), and the
+/// properties to set on it until the next reload, as `vdm.desktop` takes them (hyprland-vdm 0.9). Their
+/// names and values are hyprland-vdm's to check.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PropertiesSetInput {
+    #[serde(default)]
+    pub desktop: Option<Value>,
+    pub properties: serde_json::Map<String, Value>,
+}
+
+/// `desktops.properties.reset`: a desktop as above, and the fields set at runtime to drop; all of them
+/// where none is named (hyprland-vdm 0.9).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PropertiesResetInput {
+    pub desktop: Option<Value>,
+    pub fields: Vec<String>,
+}
+
+/// A desktop by number from 1, or `"current"`, which is also what none means: what hyprland-vdm is sent,
+/// and how the acknowledgement names it.
+fn which(desktop: Option<Value>) -> Result<(Value, String), Error> {
+    match desktop {
+        None => Ok((json!("current"), "the current desktop".into())),
+        Some(Value::String(s)) if s == "current" => Ok((json!(s), "the current desktop".into())),
+        Some(Value::Number(n)) if n.as_u64().is_some_and(|n| n >= 1) => Ok((Value::Number(n.clone()), format!("desktop {n}"))),
+        _ => Err(Error::Invalid("desktop is a number from 1 or \"current\"".into())),
+    }
+}
+
 /// `desktops.capture`: the name of the profile to print for the displays as they are (hyprland-vdm 0.8).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -250,7 +286,9 @@ pub fn unavailable(reason: &str) -> Value {
 /// `lid` come with 0.6; before, they are `null`. The `session` (`file` and the places still `pending`)
 /// comes with 0.7; it is `null` before, and where sessions are off. When it was written is left out: it
 /// changes every second something changes, and would count a change of its own each time. `editing`
-/// (the displays arranged by hand, from `vdprofile`) comes with 0.8; it is `false` before.
+/// (the displays arranged by hand, from `vdprofile`) comes with 0.8; it is `false` before. A desktop's
+/// `properties` and the fields of them set at runtime (`runtime`), and the `wallpaper` of the desktop a
+/// slot shows, come with 0.9; before, they are `{}`, `[]` and `null`.
 pub fn body(status: &Value, windows: &Value, profile: &Value) -> Value {
     let empty = Vec::new();
     let list = |v: &Value| v.as_array().unwrap_or(&empty).clone();
@@ -263,7 +301,11 @@ pub fn body(status: &Value, windows: &Value, profile: &Value) -> Value {
         .iter()
         .map(|d| {
             let index = d["index"].as_i64().unwrap_or(0);
-            json!({ "index": index, "name": d["name"], "windows": held.get(&index).copied().unwrap_or(0) })
+            json!({
+                "index": index, "name": d["name"], "windows": held.get(&index).copied().unwrap_or(0),
+                "properties": if d["properties"].is_object() { d["properties"].clone() } else { json!({}) },
+                "runtime": list(&d["runtime"]),
+            })
         })
         .collect();
     let groups: Vec<Value> = list(&status["groups"])
@@ -281,7 +323,7 @@ pub fn body(status: &Value, windows: &Value, profile: &Value) -> Value {
         .map(|s| {
             json!({
                 "slot": s["slot"], "connector": s["connector"], "output": s["output"], "group": s["group"],
-                "static": s["static"], "workspace": s["workspace"],
+                "static": s["static"], "workspace": s["workspace"], "wallpaper": s["wallpaper"],
             })
         })
         .collect();
@@ -463,13 +505,8 @@ pub fn request(command: &str, payload: &[u8]) -> Result<(Value, String), Error> 
         }
         DESTROY => {
             let i: DestroyInput = input(command, payload)?;
-            let (desktop, line) = match i.desktop {
-                None => (json!("current"), "the current desktop was removed".to_string()),
-                Some(Value::String(s)) if s == "current" => (json!(s), "the current desktop was removed".to_string()),
-                Some(Value::Number(n)) if n.as_u64().is_some_and(|n| n >= 1) => (Value::Number(n.clone()), format!("desktop {n} was removed")),
-                _ => return Err(Error::Invalid("desktop is a number from 1 or \"current\"".into())),
-            };
-            Ok((json!({ "op": "destroy", "desktop": desktop }), line))
+            let (desktop, name) = which(i.desktop)?;
+            Ok((json!({ "op": "destroy", "desktop": desktop }), format!("{name} was removed")))
         }
         SESSION => {
             let i: SessionInput = input(command, payload)?;
@@ -488,6 +525,28 @@ pub fn request(command: &str, payload: &[u8]) -> Result<(Value, String), Error> 
                 _ => return Err(Error::Invalid("action is \"edit\" or \"cancel\"".into())),
             };
             Ok((json!({ "op": "layout", "action": i.action }), line.into()))
+        }
+        PROPERTIES_SET => {
+            let i: PropertiesSetInput = input(command, payload)?;
+            if i.properties.is_empty() {
+                return Err(Error::Invalid("properties is empty: give at least one".into()));
+            }
+            let (desktop, name) = which(i.desktop)?;
+            let fields = i.properties.keys().cloned().collect::<Vec<_>>().join(", ");
+            Ok((json!({ "op": "desktop", "desktop": desktop, "set": i.properties }), format!("{name} has {fields} until the next reload")))
+        }
+        PROPERTIES_RESET => {
+            let i: PropertiesResetInput = input(command, payload)?;
+            if i.fields.iter().any(|f| f.trim().is_empty()) {
+                return Err(Error::Invalid("a field name is empty".into()));
+            }
+            let (desktop, name) = which(i.desktop)?;
+            let line = if i.fields.is_empty() {
+                format!("{name} is back to its configured properties")
+            } else {
+                format!("{name} is back to its configured {}", i.fields.join(", "))
+            };
+            Ok((json!({ "op": "desktop", "desktop": desktop, "reset": i.fields }), line))
         }
         other => Err(Error::Invalid(format!("{other} is not a command of {PLUGIN}"))),
     }
