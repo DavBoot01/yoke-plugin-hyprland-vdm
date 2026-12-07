@@ -36,16 +36,18 @@ impl Fake {
             "api": 1, "seq": 7, "count": 5, "stride": 100, "max_slots": 4,
             "profile": { "name": "home", "kind": "exact", "forced": false },
             "desktops": names.iter().enumerate().map(|(i, n)| match i + 1 {
-                3 => json!({ "index": 3, "name": n, "properties": { "layout": "master", "gaps_out": [0, 8, 0, 8], "wallpaper": "/home/u/code.jpg" }, "runtime": ["layout"] }),
+                3 => json!({ "index": 3, "name": n, "properties": { "layout": "master", "gaps_out": [0, 8, 0, 8], "wallpaper": "/home/u/code.jpg" }, "runtime": ["layout"], "scratchpads": [{ "name": "term", "windows": 1 }] }),
                 index => json!({ "index": index, "name": n, "properties": { "wallpaper": "/home/u/default.jpg" }, "runtime": [] }),
             }).collect::<Vec<_>>(),
             "groups": [{ "name": "main", "active": *self.active.lock().unwrap(), "previous": 4, "slots": [0, 1] }],
             "slots": [
-                { "slot": 0, "connector": "DP-4", "output": "home_1", "group": "main", "static": false, "binding": "slot", "lane": 0, "workspace": 1, "geometry": { "x": 0, "y": 0, "w": 2560, "h": 1440, "scale": 1.0, "transform": 0 }, "wallpaper": "/home/u/default.jpg" },
-                { "slot": 1, "connector": "DP-3", "output": "home_2", "group": "main", "static": false, "binding": "slot", "lane": 1, "workspace": 101, "geometry": { "x": 2560, "y": 0, "w": 2560, "h": 1440, "scale": 1.0, "transform": 0 }, "wallpaper": null },
+                { "slot": 0, "connector": "DP-4", "output": "home_1", "group": "main", "static": false, "binding": "slot", "lane": 0, "workspace": 1, "geometry": { "x": 0, "y": 0, "w": 2560, "h": 1440, "scale": 1.0, "transform": 0 }, "wallpaper": "/home/u/default.jpg", "scratchpad": { "desktop": 1, "name": "term" } },
+                { "slot": 1, "connector": "DP-3", "output": "home_2", "group": "main", "static": false, "binding": "slot", "lane": 1, "workspace": 101, "geometry": { "x": 2560, "y": 0, "w": 2560, "h": 1440, "scale": 1.0, "transform": 0 }, "wallpaper": null, "scratchpad": null },
             ],
             "reserved": [],
             "lid": { "output": "embedded", "closed": true, "source": "device" },
+            "scratchpads": [{ "name": "term", "exec": "kitty --class vdm-term" }, { "name": "notes", "exec": null }],
+            "sticky": [{ "address": "0x20", "connector": "DP-4" }],
             "session": { "file": "/home/u/.local/state/hyprland-vdm/session.json", "saved_at": 1796323753000_u64, "pending": 2 },
         })
     }
@@ -56,6 +58,7 @@ impl Fake {
                 "address": format!("0x{desktop}{i}"), "class": "kitty", "title": "shell", "x": 8.0, "y": 52.0,
                 "w": 1268.0, "h": 1380.0, "floating": false, "fullscreen": "none", "pinned": false, "group": null, "focus": 0,
                 "home": if desktop == 3 && i == 0 { json!("embedded") } else { Value::Null },
+                "sticky": desktop == 2 && i == 0,
             });
             let connector = ["DP-4", "DP-3"][i as usize];
             json!({
@@ -68,7 +71,10 @@ impl Fake {
         json!({ "api": 1, "seq": 7, "desktops": [
             { "index": 1, "name": "Main", "slots": [slot(1, 0, 0), slot(1, 1, 0)] },
             { "index": 2, "name": "Web", "slots": [slot(2, 0, 1), slot(2, 1, 0)] },
-            { "index": 3, "name": "Code", "slots": [slot(3, 0, 1), slot(3, 1, 1)] },
+            { "index": 3, "name": "Code", "slots": [slot(3, 0, 1), slot(3, 1, 1)], "scratchpads": [{ "name": "term", "open": "DP-4", "windows": [{
+                "address": "0x3f", "class": "vdm-term", "title": "~", "x": 384.0, "y": 292.0, "w": 1152.0, "h": 540.0,
+                "floating": true, "fullscreen": "none", "pinned": false, "group": null, "focus": 1, "home": null, "sticky": false,
+            }] }] },
         ] })
     }
 }
@@ -546,4 +552,111 @@ async fn the_windows_stream_flows_on_its_own() {
     let w = json_of(&core.take()[0], 1);
     assert_eq!((w["available"].as_bool(), w["reason"].as_str()), (Some(false), Some("hyprland-vdm is not loaded in Hyprland")));
     assert_eq!(w["desktops"], json!([]));
+}
+
+#[tokio::test]
+async fn the_status_has_the_scratchpads_and_the_sticky_windows() {
+    let (fake, core) = (Fake::new(), Core::default());
+    let d = Desktops::new();
+    d.attach(Some(fake.clone()));
+    d.refresh(&core).await.0.unwrap();
+    let s = status(&core, &d).await;
+    assert_eq!(s["scratchpads"], json!([{ "name": "term", "exec": "kitty --class vdm-term" }, { "name": "notes", "exec": null }]));
+    assert_eq!(s["desktops"][2]["scratchpads"], json!([{ "name": "term", "windows": 1 }]));
+    assert_eq!(s["desktops"][0]["scratchpads"], json!([]));
+    assert_eq!((s["slots"][0]["scratchpad"].clone(), s["slots"][1]["scratchpad"].clone()), (json!({ "desktop": 1, "name": "term" }), Value::Null));
+    assert_eq!(s["sticky"], json!([{ "address": "0x20", "connector": "DP-4" }]));
+
+    let mut v09 = fake.status();
+    let o = v09.as_object_mut().unwrap();
+    o.remove("scratchpads");
+    o.remove("sticky");
+    for desktop in v09["desktops"].as_array_mut().unwrap() {
+        desktop.as_object_mut().unwrap().remove("scratchpads");
+    }
+    for slot in v09["slots"].as_array_mut().unwrap() {
+        slot.as_object_mut().unwrap().remove("scratchpad");
+    }
+    let b = body(&v09, &json!({}), &Value::Null);
+    assert_eq!((b["scratchpads"].clone(), b["sticky"].clone()), (json!([]), json!([])), "before hyprland-vdm 0.10");
+    assert_eq!((b["desktops"][2]["scratchpads"].clone(), b["slots"][0]["scratchpad"].clone()), (json!([]), Value::Null));
+}
+
+#[tokio::test]
+async fn the_windows_have_their_scratchpads_and_say_which_are_sticky() {
+    let (fake, core) = (Fake::new(), Core::default());
+    let d = Desktops::new();
+    d.attach(Some(fake.clone()));
+    d.refresh(&core).await.0.unwrap();
+    handle(&core, &question(WINDOWS), &d).await.unwrap();
+    let w = json_of(&core.take()[0], 1);
+    assert_eq!(w["desktops"][1]["slots"][0]["windows"][0]["sticky"], true);
+    assert_eq!(w["desktops"][2]["slots"][0]["windows"][0]["sticky"], false);
+    assert_eq!(w["desktops"][0]["scratchpads"], json!([]));
+    let p = &w["desktops"][2]["scratchpads"][0];
+    assert_eq!((p["name"].as_str(), p["open"].as_str()), (Some("term"), Some("DP-4")));
+    assert_eq!(p["windows"][0]["address"], "0x3f");
+    assert_eq!(p["windows"][0]["floating"], true);
+    assert!(p["windows"][0].get("group").is_none(), "only what a miniature needs");
+
+    let mut v09 = Fake::windows();
+    for desktop in v09["desktops"].as_array_mut().unwrap() {
+        desktop.as_object_mut().unwrap().remove("scratchpads");
+        for slot in desktop["slots"].as_array_mut().unwrap() {
+            for window in slot["windows"].as_array_mut().unwrap() {
+                window.as_object_mut().unwrap().remove("sticky");
+            }
+        }
+    }
+    let b = windows_body(&fake.status(), &v09);
+    assert_eq!(b["desktops"][2]["scratchpads"], json!([]), "before hyprland-vdm 0.10");
+    assert_eq!(b["desktops"][1]["slots"][0]["windows"][0]["sticky"], false, "before hyprland-vdm 0.11");
+}
+
+#[tokio::test]
+async fn scratchpads_and_sticky_windows_become_vdctl_requests() {
+    let (fake, core) = (Fake::new(), Core::default());
+    let d = Desktops::new();
+    d.attach(Some(fake.clone()));
+    for (cmd, payload, request, line) in [
+        (SCRATCHPAD, r#"{"action":"toggle","name":"term"}"#, r#"j/vdctl {"action":"toggle","name":"term","op":"scratchpad"}"#, "the scratchpad term was summoned or dismissed"),
+        (SCRATCHPAD, r#"{"action":"move","name":"term"}"#, r#"j/vdctl {"action":"move","name":"term","op":"scratchpad"}"#, "the focused window was moved into or out of the scratchpad term"),
+        (SCRATCHPAD, r#"{"action":"move","name":"notes","window":"0x21"}"#, r#"j/vdctl {"action":"move","name":"notes","op":"scratchpad","window":"0x21"}"#, "window 0x21 was moved into or out of the scratchpad notes"),
+        (STICKY, r#"{"action":"toggle"}"#, r#"j/vdctl {"action":"toggle","op":"sticky"}"#, "the focused window was made sticky or ordinary"),
+        (STICKY, r#"{"action":"on","window":"0x21"}"#, r#"j/vdctl {"action":"on","op":"sticky","window":"0x21"}"#, "window 0x21 is on every desktop of its output"),
+        (STICKY, r#"{"action":"off","window":"0x21"}"#, r#"j/vdctl {"action":"off","op":"sticky","window":"0x21"}"#, "window 0x21 stays on its desktop"),
+    ] {
+        handle(&core, &command(cmd, payload), &d).await.unwrap();
+        assert_eq!(fake.asked.lock().unwrap().pop().unwrap(), request);
+        assert_eq!(core.take(), vec![format!("ack Done: {line}")]);
+    }
+
+    *fake.answer.lock().unwrap() = r#"{"error":"scratchpad 'mail' is not declared","code":"not_found"}"#.into();
+    handle(&core, &command(SCRATCHPAD, r#"{"action":"toggle","name":"mail"}"#), &d).await.unwrap();
+    assert_eq!(core.take(), vec!["ack Failed: not_found: scratchpad 'mail' is not declared"]);
+    *fake.answer.lock().unwrap() = r#"{"error":"0x21 is on a special workspace: it cannot be sticky","code":"not_applicable"}"#.into();
+    handle(&core, &command(STICKY, r#"{"action":"on","window":"0x21"}"#), &d).await.unwrap();
+    assert_eq!(core.take(), vec!["ack Failed: not_applicable: 0x21 is on a special workspace: it cannot be sticky"]);
+    *fake.answer.lock().unwrap() = r#"{"error":"unknown operation 'sticky'","code":"bad_argument"}"#.into();
+    handle(&core, &command(STICKY, r#"{"action":"toggle"}"#), &d).await.unwrap();
+    assert_eq!(core.take(), vec!["ack Failed: invalid: unknown operation 'sticky'"], "hyprland-vdm before 0.11");
+
+    let asked = fake.asked.lock().unwrap().len();
+    for (cmd, payload) in [
+        (SCRATCHPAD, "{}"),
+        (SCRATCHPAD, r#"{"action":"toggle"}"#),
+        (SCRATCHPAD, r#"{"action":"toggle","name":" "}"#),
+        (SCRATCHPAD, r#"{"action":"open","name":"term"}"#),
+        (SCRATCHPAD, r#"{"action":"toggle","name":"term","window":"0x21"}"#),
+        (SCRATCHPAD, r#"{"action":"move","name":"term","window":""}"#),
+        (SCRATCHPAD, r#"{"action":"toggle","name":"term","desktop":2}"#),
+        (STICKY, "{}"),
+        (STICKY, r#"{"action":"pin"}"#),
+        (STICKY, r#"{"action":"on","window":" "}"#),
+        (STICKY, r#"{"action":"on","window":33}"#),
+    ] {
+        handle(&core, &command(cmd, payload), &d).await.unwrap();
+        assert!(core.take()[0].starts_with("ack Failed: invalid: "), "{cmd} {payload}");
+    }
+    assert_eq!(fake.asked.lock().unwrap().len(), asked, "nothing invalid reaches Hyprland");
 }

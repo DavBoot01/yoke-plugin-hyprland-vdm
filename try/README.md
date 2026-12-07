@@ -33,6 +33,9 @@ echo '{"name":"home"}'          | yoke unit ask desktops desktops.capture --inpu
 echo '{"action":"cancel"}'      | yoke unit command desktops desktops.layout --input -
 echo '{"properties":{"layout":"master","gaps_out":"0 8"}}' | yoke unit command desktops desktops.properties.set --input -
 echo '{"desktop":3,"fields":["layout"]}'                   | yoke unit command desktops desktops.properties.reset --input -
+echo '{"action":"toggle","name":"term"}' | yoke unit command desktops desktops.scratchpad --input -
+echo '{"action":"move","name":"term"}'   | yoke unit command desktops desktops.scratchpad --input -
+echo '{"action":"toggle"}'               | yoke unit command desktops desktops.sticky --input -
 ```
 
 Unloading hyprland-vdm (`hyprctl plugin unload …`) or closing Hyprland turns the status unavailable, with its reason; loading it again, or a new Hyprland, brings it back.

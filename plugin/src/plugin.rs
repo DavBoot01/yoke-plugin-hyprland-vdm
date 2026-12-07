@@ -5,7 +5,8 @@
 //!   shown before, the slots, the monitor profile, the profiles that can be forced, the laptop's lid and the
 //!   session (how many reopened windows still wait for their place), and whether the displays are being
 //!   arranged by hand; each desktop's properties (layout, gaps, decorations, wallpaper) and the wallpaper
-//!   each slot shows. A client that subscribes and then asks holds
+//!   each slot shows; the scratchpads declared, those of each desktop that hold windows and the one open
+//!   on each slot, and the sticky windows. A client that subscribes and then asks holds
 //!   the present state, and drops what the stream brings at or below the sequence it was answered with.
 //!   The record is read again whenever hyprland-vdm says something changed, and counted only when it did.
 //! - **`desktops.windows` is a question and a stream too**, with a sequence of its own: every desktop with
@@ -19,7 +20,8 @@
 //! - **The commands are hyprland-vdm's own** (`vdctl` in its JSON form): switching, renaming, moving a
 //!   window (to a desktop, a slot, a position), focusing a window, forcing a profile, creating and
 //!   destroying a desktop, writing the session or forgetting its places, arranging the displays by hand
-//!   and ending it, setting a desktop's properties until the next reload and dropping them. hyprland-vdm's
+//!   and ending it, setting a desktop's properties until the next reload and dropping them, summoning a
+//!   scratchpad or moving a window into it, and making a window sticky. hyprland-vdm's
 //!   error codes come
 //!   back as the command's failure.
 //! - **A notice of hyprland-vdm** (`notify_via = "events"`) becomes a desktop notification and the
@@ -60,8 +62,12 @@ pub const SESSION: &str = "desktops.session";
 pub const LAYOUT: &str = "desktops.layout";
 pub const PROPERTIES_SET: &str = "desktops.properties.set";
 pub const PROPERTIES_RESET: &str = "desktops.properties.reset";
-pub const COMMANDS: [&str; 11] =
-    [SWITCH, RENAME, WINDOW_MOVE, WINDOW_FOCUS, PROFILE_SET, CREATE, DESTROY, SESSION, LAYOUT, PROPERTIES_SET, PROPERTIES_RESET];
+pub const SCRATCHPAD: &str = "desktops.scratchpad";
+pub const STICKY: &str = "desktops.sticky";
+pub const COMMANDS: [&str; 13] = [
+    SWITCH, RENAME, WINDOW_MOVE, WINDOW_FOCUS, PROFILE_SET, CREATE, DESTROY, SESSION, LAYOUT, PROPERTIES_SET, PROPERTIES_RESET,
+    SCRATCHPAD, STICKY,
+];
 
 pub const STREAMS: [&str; 2] = [STATUS, WINDOWS];
 
@@ -247,6 +253,28 @@ pub struct PropertiesResetInput {
     pub fields: Vec<String>,
 }
 
+/// `desktops.scratchpad`: `"toggle"` summons the current desktop's scratchpad `name` on the focused
+/// output, or dismisses it; `"move"` puts a window (the focused one where none is given) into it, or takes
+/// one already in it back to the current desktop (hyprland-vdm 0.10).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScratchpadInput {
+    pub action: String,
+    pub name: String,
+    #[serde(default)]
+    pub window: Option<String>,
+}
+
+/// `desktops.sticky`: `"on"`, `"off"` or `"toggle"`, for a window by address, or the focused one where
+/// none is given: a sticky window is on every desktop of its output (hyprland-vdm 0.11).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StickyInput {
+    pub action: String,
+    #[serde(default)]
+    pub window: Option<String>,
+}
+
 /// A desktop by number from 1, or `"current"`, which is also what none means: what hyprland-vdm is sent,
 /// and how the acknowledgement names it.
 fn which(desktop: Option<Value>) -> Result<(Value, String), Error> {
@@ -288,7 +316,11 @@ pub fn unavailable(reason: &str) -> Value {
 /// changes every second something changes, and would count a change of its own each time. `editing`
 /// (the displays arranged by hand, from `vdprofile`) comes with 0.8; it is `false` before. A desktop's
 /// `properties` and the fields of them set at runtime (`runtime`), and the `wallpaper` of the desktop a
-/// slot shows, come with 0.9; before, they are `{}`, `[]` and `null`.
+/// slot shows, come with 0.9; before, they are `{}`, `[]` and `null`. The scratchpads declared
+/// (`scratchpads`: `name`, `exec`), those of a desktop that hold windows (`scratchpads`: `name`, `windows`,
+/// how many) and the one open on a slot (`scratchpad`: `desktop`, `name`) come with 0.10; before, they are
+/// `[]`, `[]` and `null`. The sticky windows (`sticky`: `address`, and the `connector` it follows) come
+/// with 0.11; before, they are `[]`.
 pub fn body(status: &Value, windows: &Value, profile: &Value) -> Value {
     let empty = Vec::new();
     let list = |v: &Value| v.as_array().unwrap_or(&empty).clone();
@@ -305,6 +337,7 @@ pub fn body(status: &Value, windows: &Value, profile: &Value) -> Value {
                 "index": index, "name": d["name"], "windows": held.get(&index).copied().unwrap_or(0),
                 "properties": if d["properties"].is_object() { d["properties"].clone() } else { json!({}) },
                 "runtime": list(&d["runtime"]),
+                "scratchpads": list(&d["scratchpads"]),
             })
         })
         .collect();
@@ -324,6 +357,7 @@ pub fn body(status: &Value, windows: &Value, profile: &Value) -> Value {
             json!({
                 "slot": s["slot"], "connector": s["connector"], "output": s["output"], "group": s["group"],
                 "static": s["static"], "workspace": s["workspace"], "wallpaper": s["wallpaper"],
+                "scratchpad": s["scratchpad"],
             })
         })
         .collect();
@@ -339,6 +373,8 @@ pub fn body(status: &Value, windows: &Value, profile: &Value) -> Value {
             Value::Null
         },
         "editing": profile["editing"] == true,
+        "scratchpads": list(&status["scratchpads"]),
+        "sticky": list(&status["sticky"]),
     })
 }
 
@@ -351,13 +387,24 @@ pub fn no_windows(reason: &str) -> Value {
 /// desktop carries its output's place in the layout (`x`, `y`, from `vdstatus`) and its size and scale
 /// (from `vdwindows`), all logical pixels, so that a miniature keeps the monitors where they are; windows
 /// are at their geometry relative to the output, as `vdwindows` gives it, with the display they go back to
-/// when it returns (`home`, from hyprland-vdm 0.6; `null` otherwise).
+/// when it returns (`home`, from hyprland-vdm 0.6; `null` otherwise) and whether it is sticky (`sticky`,
+/// on every desktop of its output, listed on the one where it is now: from 0.11; `false` before). A
+/// desktop's scratchpads that hold windows (`scratchpads`: `name`, the connector it is `open` on or
+/// `null`, and its `windows`, relative to the output they are on) come with 0.10; `[]` before.
 pub fn windows_body(status: &Value, windows: &Value) -> Value {
     let empty = Vec::new();
     let list = |v: &Value| v.as_array().unwrap_or(&empty).clone();
     let declared = list(&status["slots"]);
     let active: HashMap<String, Value> =
         list(&status["groups"]).iter().filter_map(|g| Some((g["name"].as_str()?.to_string(), g["active"].clone()))).collect();
+    let window = |w: &Value| {
+        json!({
+            "address": w["address"], "class": w["class"], "title": w["title"],
+            "x": w["x"], "y": w["y"], "w": w["w"], "h": w["h"],
+            "floating": w["floating"], "fullscreen": w["fullscreen"], "pinned": w["pinned"],
+            "focus": w["focus"], "home": w["home"], "sticky": w["sticky"] == true,
+        })
+    };
     let desktops: Vec<Value> = list(&windows["desktops"])
         .iter()
         .map(|d| {
@@ -367,17 +414,7 @@ pub fn windows_body(status: &Value, windows: &Value) -> Value {
                     let decl = declared.iter().find(|x| x["slot"] == s["slot"] && x["connector"] == s["connector"]);
                     let at = |k: &str| decl.map_or(json!(0), |x| x["geometry"][k].clone());
                     let out = &s["output"];
-                    let windows: Vec<Value> = list(&s["windows"])
-                        .iter()
-                        .map(|w| {
-                            json!({
-                                "address": w["address"], "class": w["class"], "title": w["title"],
-                                "x": w["x"], "y": w["y"], "w": w["w"], "h": w["h"],
-                                "floating": w["floating"], "fullscreen": w["fullscreen"], "pinned": w["pinned"],
-                                "focus": w["focus"], "home": w["home"],
-                            })
-                        })
-                        .collect();
+                    let windows: Vec<Value> = list(&s["windows"]).iter().map(window).collect();
                     json!({
                         "slot": s["slot"], "connector": s["connector"],
                         "output": decl.map_or(Value::Null, |x| x["output"].clone()),
@@ -392,7 +429,14 @@ pub fn windows_body(status: &Value, windows: &Value) -> Value {
             let shown = slots.iter().any(|s| {
                 s["static"] != true && s["group"].as_str().and_then(|g| active.get(g)).is_some_and(|a| a == index)
             });
-            json!({ "index": index, "name": d["name"], "active": shown, "slots": slots })
+            let scratchpads: Vec<Value> = list(&d["scratchpads"])
+                .iter()
+                .map(|p| {
+                    let windows: Vec<Value> = list(&p["windows"]).iter().map(window).collect();
+                    json!({ "name": p["name"], "open": p["open"], "windows": windows })
+                })
+                .collect();
+            json!({ "index": index, "name": d["name"], "active": shown, "slots": slots, "scratchpads": scratchpads })
         })
         .collect();
     json!({ "available": true, "reason": null, "desktops": desktops })
@@ -547,6 +591,49 @@ pub fn request(command: &str, payload: &[u8]) -> Result<(Value, String), Error> 
                 format!("{name} is back to its configured {}", i.fields.join(", "))
             };
             Ok((json!({ "op": "desktop", "desktop": desktop, "reset": i.fields }), line))
+        }
+        SCRATCHPAD => {
+            let i: ScratchpadInput = input(command, payload)?;
+            if i.name.trim().is_empty() {
+                return Err(Error::Invalid("name is empty".into()));
+            }
+            let mut r = json!({ "op": "scratchpad", "action": i.action, "name": i.name });
+            let line = match (i.action.as_str(), i.window) {
+                ("toggle", None) => format!("the scratchpad {} was summoned or dismissed", i.name),
+                ("toggle", Some(_)) => return Err(Error::Invalid("toggle takes no window".into())),
+                ("move", window) => {
+                    let which = match window {
+                        Some(w) if w.trim().is_empty() => return Err(Error::Invalid("window is empty".into())),
+                        Some(w) => {
+                            r["window"] = json!(w);
+                            format!("window {w}")
+                        }
+                        None => "the focused window".into(),
+                    };
+                    format!("{which} was moved into or out of the scratchpad {}", i.name)
+                }
+                _ => return Err(Error::Invalid("action is \"toggle\" or \"move\"".into())),
+            };
+            Ok((r, line))
+        }
+        STICKY => {
+            let i: StickyInput = input(command, payload)?;
+            let mut r = json!({ "op": "sticky", "action": i.action });
+            let which = match i.window {
+                Some(w) if w.trim().is_empty() => return Err(Error::Invalid("window is empty".into())),
+                Some(w) => {
+                    r["window"] = json!(w);
+                    format!("window {w}")
+                }
+                None => "the focused window".into(),
+            };
+            let line = match i.action.as_str() {
+                "on" => format!("{which} is on every desktop of its output"),
+                "off" => format!("{which} stays on its desktop"),
+                "toggle" => format!("{which} was made sticky or ordinary"),
+                _ => return Err(Error::Invalid("action is \"on\", \"off\" or \"toggle\"".into())),
+            };
+            Ok((r, line))
         }
         other => Err(Error::Invalid(format!("{other} is not a command of {PLUGIN}"))),
     }

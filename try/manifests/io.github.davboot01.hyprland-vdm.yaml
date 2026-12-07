@@ -16,6 +16,8 @@ commands:
   - id: desktops.layout
   - id: desktops.properties.set
   - id: desktops.properties.reset
+  - id: desktops.scratchpad
+  - id: desktops.sticky
 queries:
   - id: desktops.status
   - id: desktops.windows
@@ -65,6 +67,12 @@ capabilities:
   - name: command.desktops.properties.reset.accept
     governs:
       command: desktops.properties.reset
+  - name: command.desktops.scratchpad.accept
+    governs:
+      command: desktops.scratchpad
+  - name: command.desktops.sticky.accept
+    governs:
+      command: desktops.sticky
   - name: stream.desktops.status.publish
     governs:
       stream: desktops.status
