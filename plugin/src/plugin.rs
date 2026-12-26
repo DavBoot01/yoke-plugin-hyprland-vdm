@@ -21,7 +21,7 @@
 //!   window (to a desktop, a slot, a position), focusing a window, forcing a profile, creating and
 //!   destroying a desktop, writing the session or forgetting its places, arranging the displays by hand
 //!   and ending it, setting a desktop's properties until the next reload and dropping them, summoning a
-//!   scratchpad or moving a window into it, and making a window sticky. hyprland-vdm's
+//!   scratchpad or moving a window into it, making a window sticky, and overriding the lid. hyprland-vdm's
 //!   error codes come
 //!   back as the command's failure.
 //! - **A notice of hyprland-vdm** (`notify_via = "events"`) becomes a desktop notification and the
@@ -64,9 +64,10 @@ pub const PROPERTIES_SET: &str = "desktops.properties.set";
 pub const PROPERTIES_RESET: &str = "desktops.properties.reset";
 pub const SCRATCHPAD: &str = "desktops.scratchpad";
 pub const STICKY: &str = "desktops.sticky";
-pub const COMMANDS: [&str; 13] = [
+pub const LID: &str = "desktops.lid";
+pub const COMMANDS: [&str; 14] = [
     SWITCH, RENAME, WINDOW_MOVE, WINDOW_FOCUS, PROFILE_SET, CREATE, DESTROY, SESSION, LAYOUT, PROPERTIES_SET, PROPERTIES_RESET,
-    SCRATCHPAD, STICKY,
+    SCRATCHPAD, STICKY, LID,
 ];
 
 pub const STREAMS: [&str; 2] = [STATUS, WINDOWS];
@@ -273,6 +274,14 @@ pub struct StickyInput {
     pub action: String,
     #[serde(default)]
     pub window: Option<String>,
+}
+
+/// `desktops.lid`: `"closed"` or `"open"` overrides the lid state hyprland-vdm uses, `"auto"` follows
+/// the lid switch again (hyprland-vdm 0.6).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LidInput {
+    pub state: String,
 }
 
 /// A desktop by number from 1, or `"current"`, which is also what none means: what hyprland-vdm is sent,
@@ -634,6 +643,16 @@ pub fn request(command: &str, payload: &[u8]) -> Result<(Value, String), Error> 
                 _ => return Err(Error::Invalid("action is \"on\", \"off\" or \"toggle\"".into())),
             };
             Ok((r, line))
+        }
+        LID => {
+            let i: LidInput = input(command, payload)?;
+            let line = match i.state.as_str() {
+                "closed" => "the lid counts as closed",
+                "open" => "the lid counts as open",
+                "auto" => "the lid follows its switch again",
+                _ => return Err(Error::Invalid("state is \"closed\", \"open\" or \"auto\"".into())),
+            };
+            Ok((json!({ "op": "lid", "state": i.state }), line.into()))
         }
         other => Err(Error::Invalid(format!("{other} is not a command of {PLUGIN}"))),
     }

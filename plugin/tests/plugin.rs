@@ -660,3 +660,33 @@ async fn scratchpads_and_sticky_windows_become_vdctl_requests() {
     }
     assert_eq!(fake.asked.lock().unwrap().len(), asked, "nothing invalid reaches Hyprland");
 }
+
+#[tokio::test]
+async fn the_lid_becomes_a_vdctl_request() {
+    let (fake, core) = (Fake::new(), Core::default());
+    let d = Desktops::new();
+    d.attach(Some(fake.clone()));
+    for (payload, request, line) in [
+        (r#"{"state":"closed"}"#, r#"j/vdctl {"op":"lid","state":"closed"}"#, "the lid counts as closed"),
+        (r#"{"state":"open"}"#, r#"j/vdctl {"op":"lid","state":"open"}"#, "the lid counts as open"),
+        (r#"{"state":"auto"}"#, r#"j/vdctl {"op":"lid","state":"auto"}"#, "the lid follows its switch again"),
+    ] {
+        handle(&core, &command(LID, payload), &d).await.unwrap();
+        assert_eq!(fake.asked.lock().unwrap().pop().unwrap(), request);
+        assert_eq!(core.take(), vec![format!("ack Done: {line}")]);
+    }
+
+    *fake.answer.lock().unwrap() = r#"{"error":"no output is declared with lid = true","code":"not_applicable"}"#.into();
+    handle(&core, &command(LID, r#"{"state":"closed"}"#), &d).await.unwrap();
+    assert_eq!(core.take(), vec!["ack Failed: not_applicable: no output is declared with lid = true"]);
+    *fake.answer.lock().unwrap() = r#"{"error":"unknown operation 'lid'","code":"bad_argument"}"#.into();
+    handle(&core, &command(LID, r#"{"state":"closed"}"#), &d).await.unwrap();
+    assert_eq!(core.take(), vec!["ack Failed: invalid: unknown operation 'lid'"], "hyprland-vdm before 0.6");
+
+    let asked = fake.asked.lock().unwrap().len();
+    for payload in ["{}", r#"{"state":"shut"}"#, r#"{"state":true}"#, r#"{"state":"auto","output":"embedded"}"#] {
+        handle(&core, &command(LID, payload), &d).await.unwrap();
+        assert!(core.take()[0].starts_with("ack Failed: invalid: "), "{payload}");
+    }
+    assert_eq!(fake.asked.lock().unwrap().len(), asked, "nothing invalid reaches Hyprland");
+}
